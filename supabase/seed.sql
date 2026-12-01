@@ -1,0 +1,2 @@
+-- Local seed (supabase db reset). Kept empty on purpose: sign in through the portal, then make yourself staff with
+--   just make-admin you@example.com

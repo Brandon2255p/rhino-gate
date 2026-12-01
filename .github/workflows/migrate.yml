@@ -1,0 +1,52 @@
+name: Migrate
+
+# On every push to main, push supabase/migrations to the hosted Supabase project (same as Together). `supabase db
+# push` only applies migrations the project hasn't recorded yet, so a push with no new migrations changes nothing.
+#
+# Settings > Secrets and variables > Actions:
+#   variable SUPABASE_PROJECT_REF  the project's ref (from its dashboard URL)
+#   secret   SUPABASE_ACCESS_TOKEN required (https://supabase.com/dashboard/account/tokens)
+#   secret   SUPABASE_DB_PASSWORD  optional; with it the CLI connects as postgres
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: migrate-production
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  migrate:
+    name: Push migrations to Supabase
+    runs-on: ubuntu-latest
+    if: vars.SUPABASE_PROJECT_REF != ''
+    env:
+      SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+      SUPABASE_DB_PASSWORD: ${{ secrets.SUPABASE_DB_PASSWORD }}
+      SUPABASE_PROJECT_REF: ${{ vars.SUPABASE_PROJECT_REF }}
+      SUPABASE_YES: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Access token is set
+        run: '[ -n "$SUPABASE_ACCESS_TOKEN" ] || { echo "::error::set the SUPABASE_ACCESS_TOKEN secret"; exit 1; }'
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm test:db
+      - uses: supabase/setup-cli@v1
+        with:
+          version: 3.0.0
+      - name: Link
+        run: supabase link --project-ref "$SUPABASE_PROJECT_REF"
+      - name: Pending migrations
+        run: supabase migration list --remote ${SUPABASE_DB_PASSWORD:+--password "$SUPABASE_DB_PASSWORD"}
+      - name: Push
+        run: supabase db push --remote ${SUPABASE_DB_PASSWORD:+--password "$SUPABASE_DB_PASSWORD"}
