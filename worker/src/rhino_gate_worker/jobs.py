@@ -1,0 +1,375 @@
+"""The worker's job handlers: GitHub webhooks, analysing a pull request, publishing a staff decision, and the SLA
+sweep. Everything that talks to GitHub or the database for a job lives here; the decisions themselves are pure
+(analysis/, decide.py, report.py)."""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Callable
+from datetime import UTC, datetime
+from typing import Any
+
+from .analysis import engine, repo_config
+from .analysis.model import ChangedFile, Tier
+from .analysis.rules import path_reasons
+from .checkout import CheckoutError, checkout
+from .config import Settings
+from .db import Database, Row
+from .decide import TaskSpec, decide
+from .github import GitHub404, GitHubApp, GitHubError
+from .report import check_output, decision_comment, headline, summary_comment
+
+log = logging.getLogger("rhino_gate.worker")
+CONFIG_FILE = ".rhinogate.yml"
+ANALYSE_ACTIONS = {"opened", "reopened", "synchronize", "ready_for_review"}
+
+
+def utcnow() -> datetime:
+    return datetime.now(UTC)
+
+
+class Worker:
+    def __init__(
+        self,
+        db: Database,
+        gh: GitHubApp,
+        settings: Settings,
+        *,
+        analyser: Callable[..., Any] = engine.analyse,
+        checkout_fn: Callable[..., Any] = checkout,
+        now: Callable[[], datetime] = utcnow,
+    ):
+        self.db, self.gh, self.settings = db, gh, settings
+        self.analyser, self.checkout_fn, self.now = analyser, checkout_fn, now
+
+    # the loop
+    def run_once(self, limit: int = 5) -> int:
+        jobs = self.db.claim(limit, self.settings.lock_seconds)
+        for job in jobs:
+            try:
+                self.handle(job)
+                self.db.done(job["id"])
+            except GitHub404 as e:
+                log.warning("job %s: %s (gone on GitHub, dropping)", job["id"], e)
+                self.db.done(job["id"])
+            except Exception as e:  # noqa: BLE001 - every failure is retried with backoff
+                log.exception("job %s (%s) failed", job["id"], job["kind"])
+                self.db.retry(job["id"], min(60 * job["attempts"] ** 2, 3600), f"{type(e).__name__}: {e}")
+        return len(jobs)
+
+    def handle(self, job: Row) -> None:
+        payload = job["payload"] or {}
+        if job["kind"] == "webhook":
+            self.on_webhook(payload["event"], payload["body"])
+        elif job["kind"] == "analyze":
+            self.analyze(str(job["pull_request_id"]), payload.get("head_sha"))
+        elif job["kind"] == "publish_decision":
+            self.publish(str(job["pull_request_id"]), payload["review_id"])
+        else:
+            raise ValueError(f"unknown job kind {job['kind']}")
+
+    # webhooks
+    def on_webhook(self, event: str, body: dict) -> None:
+        handler = {
+            "installation": self.on_installation,
+            "installation_repositories": self.on_installation_repositories,
+            "pull_request": self.on_pull_request,
+            "check_run": self.on_check_run,
+            "check_suite": self.on_check_suite,
+        }.get(event)
+        if handler:
+            handler(body)
+
+    def on_installation(self, body: dict) -> None:
+        inst = body["installation"]
+        iid, action = int(inst["id"]), body.get("action")
+        if action == "deleted":
+            self.db.mark_installation(iid, "deleted_at", self.now())
+        elif action == "suspend":
+            self.db.mark_installation(iid, "suspended_at", self.now())
+        else:  # created, new_permissions_accepted, unsuspend
+            account = inst.get("account") or {}
+            self.db.upsert_installation(iid, account.get("login", ""), account.get("type", "User"))
+            for repo in body.get("repositories") or []:
+                self.db.upsert_repository(iid, repo)
+
+    def on_installation_repositories(self, body: dict) -> None:
+        iid = int(body["installation"]["id"])
+        account = body["installation"].get("account") or {}
+        self.db.upsert_installation(iid, account.get("login", ""), account.get("type", "User"))
+        for repo in body.get("repositories_added") or []:
+            self.db.upsert_repository(iid, repo)
+        for repo in body.get("repositories_removed") or []:
+            self.db.deactivate_repository(int(repo["id"]))
+
+    def _repo(self, body: dict) -> Row | None:
+        repo = self.db.repository_by_github_id(int(body["repository"]["id"]))
+        if repo is None and body.get("installation"):
+            self.db.upsert_repository(int(body["installation"]["id"]), body["repository"])
+            repo = self.db.repository_by_github_id(int(body["repository"]["id"]))
+        return repo
+
+    def on_pull_request(self, body: dict) -> None:
+        repo = self._repo(body)
+        # no account means no NDA accepted for this code yet: don't read it
+        if repo is None or repo["account_id"] is None or not repo["active"]:
+            return
+        action, pr_data = body.get("action"), body["pull_request"]
+        before = self.db.one(
+            "select status from public.pull_requests where repository_id = %s and number = %s",
+            (repo["id"], pr_data["number"]),
+        )
+        pr = self.db.upsert_pull_request(repo, pr_data)
+
+        if action in ANALYSE_ACTIONS:
+            self.db.update_pr(pr["id"], status="queued")
+            self.db.enqueue("analyze", str(pr["id"]), {"head_sha": pr["head_sha"]})
+        elif action == "labeled":
+            self.on_label(pr, repo, body)
+        elif action == "closed":
+            self.on_closed(pr, before["status"] if before else None, bool(pr_data.get("merged")))
+
+    def on_closed(self, pr: Row, status_before: str | None, merged: bool) -> None:
+        if merged and status_before in ("held", "blocked", "changes_requested"):
+            self.db.close_tasks(pr["id"], ("review",))
+            spec = TaskSpec(
+                "post_merge_review", 0, f"Merged while {status_before}: #{pr['number']} {pr['title']}", self.now()
+            )
+            self.db.upsert_task(spec, pr)
+            self.db.audit(
+                pr["account_id"],
+                "pr.merged_while_held",
+                {"pull_request_id": pr["id"], "number": pr["number"], "status": status_before},
+            )
+        if status_before in ("queued", "analysing", "held", "blocked"):
+            self.db.update_pr(pr["id"], status="closed")
+        if not merged:
+            self.db.close_tasks(pr["id"], ("review", "critical", "post_merge_review"))
+
+    def on_label(self, pr: Row, repo: Row, body: dict) -> None:
+        label = (body.get("label") or {}).get("name", "")
+        cfg = repo_config.parse(
+            self.gh.file_text(repo["installation_id"], repo["full_name"], CONFIG_FILE, pr["head_sha"])
+        )
+        if label != cfg.override_label or pr["status"] not in ("held", "blocked", "changes_requested"):
+            return
+        sender = (body.get("sender") or {}).get("login", "")
+        iid, name = repo["installation_id"], repo["full_name"]
+        if self.gh.permission(iid, name, sender) != "admin":
+            self.gh.comment(
+                iid, name, pr["number"], f"@{sender} only repository admins can use `{label}`. The hold stays in place."
+            )
+            return
+        if self.db.open_secret_findings(pr["id"]):
+            self.gh.comment(
+                iid,
+                name,
+                pr["number"],
+                f"`{label}` can't release this pull request: it contains a committed secret. Rotate the "
+                "secret and remove it from the code first.",
+            )
+            return
+        if pr["check_run_id"]:
+            self.gh.update_check(
+                iid,
+                name,
+                pr["check_run_id"],
+                status="completed",
+                conclusion="success",
+                output={
+                    "title": f"Overridden by @{sender}: senior review follows after merge",
+                    "summary": "A repository admin released this hold. Rhino Gate will still review it.",
+                },
+            )
+        self.db.update_pr(pr["id"], status="overridden", decided_at=self.now())
+        self.db.close_tasks(pr["id"], ("review",))
+        self.db.upsert_task(
+            TaskSpec("post_merge_review", 1, f"Overridden by @{sender}: #{pr['number']} {pr['title']}", self.now()), pr
+        )
+        self.db.audit(pr["account_id"], "pr.overridden", {"pull_request_id": pr["id"], "by": sender})
+
+    def on_check_run(self, body: dict) -> None:
+        check = body.get("check_run") or {}
+        pr = self.db.one("select * from public.pull_requests where check_run_id = %s", (check.get("id"),))
+        if pr is None:
+            return
+        action = body.get("action")
+        identifier = (body.get("requested_action") or {}).get("identifier")
+        if action == "requested_action" and identifier == "urgent":
+            self.db.bump_task(pr["id"])
+            self.db.audit(
+                pr["account_id"],
+                "pr.urgent_requested",
+                {"pull_request_id": pr["id"], "by": (body.get("sender") or {}).get("login")},
+            )
+        elif (action == "requested_action" and identifier == "rerun") or action == "rerequested":
+            self.db.enqueue("analyze", str(pr["id"]), {"head_sha": pr["head_sha"]})
+
+    def on_check_suite(self, body: dict) -> None:
+        if body.get("action") != "rerequested":
+            return
+        sha = (body.get("check_suite") or {}).get("head_sha")
+        for pr in self.db.all(
+            "select id, head_sha from public.pull_requests where head_sha = %s and state = 'open'", (sha,)
+        ):
+            self.db.enqueue("analyze", str(pr["id"]), {"head_sha": pr["head_sha"]})
+
+    # analysis
+    def analyze(self, pr_id: str, head_sha: str | None) -> None:
+        ctx = self.db.pr_context(pr_id)
+        if ctx is None or ctx["state"] != "open" or (head_sha and ctx["head_sha"] != head_sha):
+            return  # closed, or a newer commit has its own job
+        iid, repo, sha = ctx["installation_id"], ctx["repo"], ctx["head_sha"]
+        self.db.update_pr(pr_id, status="analysing")
+        check_id = self.gh.create_check(
+            iid,
+            repo,
+            sha,
+            self.settings.check_name,
+            status="in_progress",
+            output={"title": "Checking your changes…", "summary": "Rhino Gate is analysing this commit."},
+        )
+        self.db.update_pr(pr_id, check_run_id=check_id)
+
+        files = self.gh.pr_files(iid, repo, ctx["number"])
+        cfg = repo_config.parse(self.gh.file_text(iid, repo, CONFIG_FILE, sha))
+        business = ctx["business"] or {}
+        kwargs = dict(
+            config=cfg,
+            business=business,
+            knowledge=self.db.knowledge(ctx["b_id"]),
+            title=ctx["title"],
+            ai_key=self.settings.anthropic_api_key or None,
+            ai_model=self.settings.ai_model,
+        )
+        try:
+            with self.checkout_fn(repo, sha, self.gh.token(iid), self.settings.workdir) as path:
+                analysis = self.analyser(files, checkout=path, **kwargs)
+        except CheckoutError as e:
+            log.warning("checkout of %s@%s failed, analysing the diff only: %s", repo, sha, e)
+            analysis = self.analyser(files, checkout=None, **kwargs)
+
+        carried = self._approval_carries(ctx, analysis.reasons, iid)
+        outcome = decide(
+            plan=ctx["b_plan"] if ctx["b_id"] else None,
+            tier=analysis.tier,
+            is_draft=ctx["is_draft"],
+            sla_hours=ctx["b_sla_hours"] or 8,
+            number=ctx["number"],
+            repo=repo,
+            now=self.now(),
+            carried_approval=carried,
+            headline=headline(analysis),
+        )
+
+        self.db.save_analysis(ctx, analysis)
+        fields: dict[str, Any] = {"risk_tier": analysis.tier.db, "status": outcome.status}
+        if outcome.status == "held":
+            fields |= {"held_at": ctx["held_at"] or self.now(), "sla_due_at": outcome.sla_due_at}
+        self.db.update_pr(pr_id, **fields)
+        if outcome.task:
+            self.db.upsert_task(outcome.task, ctx, analysis.effort_minutes, analysis.ai_summary or "")
+        if outcome.status in ("passed", "approved"):
+            self.db.close_tasks(pr_id, ("review",))
+
+        self.gh.update_check(
+            iid,
+            repo,
+            check_id,
+            status=outcome.check_status,
+            conclusion=outcome.conclusion,
+            output=check_output(analysis, outcome),
+        )
+        portal = f"{self.settings.portal_url.rstrip('/')}/app/pulls/{pr_id}"
+        comment_id = self.gh.upsert_comment(
+            iid, repo, ctx["number"], summary_comment(analysis, outcome, portal), ctx["summary_comment_id"]
+        )
+        self.db.update_pr(pr_id, summary_comment_id=comment_id)
+        self.db.audit(
+            ctx["account_id"],
+            "analysis.completed",
+            {
+                "pull_request_id": pr_id,
+                "number": ctx["number"],
+                "head_sha": sha,
+                "tier": analysis.tier.db,
+                "status": outcome.status,
+                "findings": len(analysis.findings),
+            },
+        )
+
+    def _approval_carries(self, ctx: Row, reasons: list, iid: int) -> bool:
+        """An approval on an earlier commit still stands if no high-risk file changed since it."""
+        last = self.db.last_approval(ctx["id"])
+        if last is None:
+            return False
+        if last["head_sha"] == ctx["head_sha"]:
+            return True
+        try:
+            changed = self.gh.compare_files(iid, ctx["repo"], last["head_sha"], ctx["head_sha"])
+        except GitHubError:
+            return False  # history rewritten (force push): review again
+        risky_now = {r.path for r in reasons if r.tier >= Tier.T3 and r.path}
+        risky_changed = {
+            r.path for r in path_reasons([ChangedFile(p, "modified") for p in changed]) if r.tier >= Tier.T3
+        }
+        return not (set(changed) & risky_now) and not risky_changed
+
+    # decisions
+    def publish(self, pr_id: str, review_id: str) -> None:
+        ctx = self.db.pr_context(pr_id)
+        review = self.db.review_with_reviewer(review_id)
+        if ctx is None or review is None or review["published_at"]:
+            return
+        iid, repo = ctx["installation_id"], ctx["repo"]
+        decision = review["decision"]
+        if ctx["check_run_id"] and review["head_sha"] == ctx["head_sha"] and ctx["state"] == "open":
+            title = {
+                "approve": f"Approved by {review['reviewer']}",
+                "approve_with_notes": f"Approved with notes by {review['reviewer']}",
+                "request_changes": f"Changes requested by {review['reviewer']}",
+            }[decision]
+            self.gh.update_check(
+                iid,
+                repo,
+                ctx["check_run_id"],
+                status="completed",
+                conclusion="failure" if decision == "request_changes" else "success",
+                output={"title": title, "summary": (review["body"] or title)[:60000]},
+            )
+        self.gh.comment(iid, repo, ctx["number"], decision_comment(decision, review["body"] or "", review["reviewer"]))
+        self.db.mark_published(review_id)
+        self.db.audit(ctx["account_id"], "review.published", {"pull_request_id": pr_id, "review_id": review_id})
+
+    # the SLA
+    def sla_sweep(self) -> int:
+        released = 0
+        for row in self.db.held_past_sla():
+            ctx = self.db.pr_context(str(row["id"]))
+            if ctx is None:
+                continue
+            iid, repo = ctx["installation_id"], ctx["repo"]
+            if ctx["check_run_id"]:
+                self.gh.update_check(
+                    iid,
+                    repo,
+                    ctx["check_run_id"],
+                    status="completed",
+                    conclusion="success",
+                    output={
+                        "title": "Released after the review window: senior review follows after merge",
+                        "summary": "This business chose to release holds when the review window passes, so nothing "
+                        "is blocked. The review still happens.",
+                    },
+                )
+            self.gh.comment(
+                iid,
+                repo,
+                ctx["number"],
+                "Rhino Gate released this hold because the review window passed. You can merge; the "
+                "senior review will still happen and any problems will come back to you.",
+            )
+            self.db.update_pr(ctx["id"], status="released")
+            self.db.audit(ctx["account_id"], "pr.released", {"pull_request_id": ctx["id"], "number": ctx["number"]})
+            released += 1
+        return released

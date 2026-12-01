@@ -1,0 +1,80 @@
+# Rhino Gate's own static-analysis rules, run with Opengrep on the files a pull request changes.
+# metadata.rhino_tier sets the finding's risk tier; title and fix_prompt are what the founder sees.
+# Semgrep registry rules are not licensed for use as a service, so every rule here is written for Rhino Gate.
+rules:
+  - id: node-command-injection
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: A shell command is built from a variable. If any part comes from a user, they can run commands on your server.
+    patterns:
+      - pattern-either:
+          - pattern: require("child_process").exec(`...${$X}...`, ...)
+          - pattern: exec(`...${$X}...`, ...)
+          - pattern: execSync(`...${$X}...`, ...)
+    metadata:
+      rhino_tier: t3
+      title: Shell command built from a variable
+      fix_prompt: Replace this exec call with execFile (or spawn) and pass the arguments as an array, so user input can never be read as a command.
+
+  - id: python-shell-true
+    languages: [python]
+    severity: ERROR
+    message: subprocess with shell=True runs the string through a shell; user input in it can run any command.
+    pattern: subprocess.$F(..., shell=True, ...)
+    metadata:
+      rhino_tier: t3
+      title: Shell command run with shell=True
+      fix_prompt: Call subprocess without shell=True and pass the command as a list of arguments.
+
+  - id: python-unsafe-deserialise
+    languages: [python]
+    severity: ERROR
+    message: pickle and yaml.load can run code hidden in the data they read.
+    pattern-either:
+      - pattern: pickle.loads(...)
+      - pattern: pickle.load(...)
+      - pattern: yaml.load($X)
+    metadata:
+      rhino_tier: t3
+      title: Unsafe deserialisation
+      fix_prompt: Use json, or yaml.safe_load, instead of pickle or yaml.load for data that could come from outside.
+
+  - id: weak-random-token
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: Math.random() is predictable; tokens, codes and IDs made from it can be guessed.
+    pattern-either:
+      - pattern: Math.random().toString(36)
+      - pattern: Math.random().toString(16)
+    metadata:
+      rhino_tier: t2
+      title: Guessable random token
+      fix_prompt: Generate this token with crypto.randomUUID() or crypto.getRandomValues instead of Math.random().
+
+  - id: weak-hash
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: MD5 and SHA-1 are broken for security uses such as passwords and signatures.
+    pattern-either:
+      - pattern: crypto.createHash("md5")
+      - pattern: crypto.createHash("sha1")
+    metadata:
+      rhino_tier: t2
+      title: Weak hash function
+      fix_prompt: Use SHA-256 for checksums, and bcrypt or argon2 for passwords, instead of MD5 or SHA-1.
+
+  - id: supabase-service-role-client-side
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: The Supabase service role key bypasses all row-level security. It must never reach the browser.
+    patterns:
+      - pattern-inside: |
+          "use client";
+          ...
+      - pattern-either:
+          - pattern: createClient($URL, process.env.SUPABASE_SERVICE_ROLE_KEY, ...)
+          - pattern: createClient($URL, process.env.SUPABASE_SECRET_KEY, ...)
+    metadata:
+      rhino_tier: t4
+      title: Supabase service role key used in browser code
+      fix_prompt: Move this Supabase admin client into server-only code (a route handler or server action) and use the anon/publishable key in the browser.

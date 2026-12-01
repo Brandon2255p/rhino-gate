@@ -1,0 +1,124 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  web-checks:
+    name: Web · lint, typecheck, unit + database tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm lint
+      - run: pnpm typecheck
+      - run: pnpm test
+      - name: Database tests (supabase/schemas on PGlite)
+        run: pnpm test:db
+
+  web-build:
+    name: Web · build, smoke and browser flows
+    runs-on: ubuntu-latest
+    env:
+      # the stub backend, so the app runs without a database
+      USE_STUB_DATABASE: "true"
+      NEXT_PUBLIC_USE_STUB_DATABASE: "true"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm exec playwright install --with-deps chromium
+      - run: pnpm build
+      - name: Start
+        run: |
+          pnpm start > /tmp/next.log 2>&1 &
+          for i in $(seq 1 30); do curl -fsS http://localhost:3000/api/health && exit 0; sleep 1; done
+          cat /tmp/next.log
+          exit 1
+      - name: Smoke test
+        run: |
+          for path in / /sign-in /nda /what-you-get /app /app/connect /admin; do
+            curl -fsS -o /dev/null -w "$path %{http_code}\n" "http://localhost:3000$path"
+          done
+          test "$(curl -s -o /dev/null -w '%{http_code}' -X POST http://localhost:3000/api/github/webhook -d '{}')" = 401
+      - name: Browser flows
+        run: pnpm test:e2e
+      - name: Logs
+        if: always()
+        run: cat /tmp/next.log || true
+
+  worker:
+    name: Worker · lint and tests (with Postgres)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s --health-retries 10
+    defaults:
+      run:
+        working-directory: worker
+    env:
+      RG_TEST_DATABASE_URL: postgresql://postgres@localhost:5432/postgres
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uv sync --frozen
+      - run: uv run ruff check src tests
+      - run: uv run ruff format --check src tests
+      - run: uv run pytest -q
+
+  worker-image:
+    name: Worker · Docker image builds (scanner versions resolve)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -f worker/Dockerfile -t rhino-gate-worker .
+      - name: Scanners run inside the image
+        run: |
+          docker run --rm rhino-gate-worker gitleaks version
+          docker run --rm rhino-gate-worker osv-scanner --version
+          docker run --rm rhino-gate-worker opengrep --version
+          docker run --rm rhino-gate-worker rhino-gate-worker --help
+
+  migrations:
+    name: Database · migrations apply and match the schema
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: supabase/setup-cli@v1
+        with:
+          version: 3.0.0
+      # Commits pushed by the "Build migrations" workflow don't start another CI run, so this job doesn't fail when
+      # the migration isn't committed yet: it generates it here and proves it applies. Main is guarded by the
+      # warning, the PR diff, and migrate.yml (which only pushes what's committed).
+      - name: Generate any migration the schema still needs
+        run: |
+          supabase db schema declarative sync --name ci_check --no-apply
+          if ls supabase/migrations/*_ci_check.sql >/dev/null 2>&1; then
+            echo "::warning::supabase/schemas has changes with no committed migration yet. The 'Build migrations' workflow commits it on branches; locally run: just create-migration <name>"
+            cat supabase/migrations/*_ci_check.sql
+          fi
+      - name: Every migration applies on Supabase Postgres
+        run: supabase db start

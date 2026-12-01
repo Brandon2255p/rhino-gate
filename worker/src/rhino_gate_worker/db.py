@@ -1,0 +1,275 @@
+"""Everything the worker reads and writes in Postgres. Plain SQL with psycopg; the worker connects as a role that
+bypasses row-level security and can use the private schema, so every query names the account it acts for."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Iterator
+from contextlib import contextmanager
+from datetime import datetime
+from typing import Any
+
+import psycopg
+from psycopg.rows import dict_row
+
+from .analysis.model import Analysis
+from .decide import TaskSpec
+
+Row = dict[str, Any]
+
+
+class Database:
+    def __init__(self, url: str):
+        self.url = url
+        self.conn: psycopg.Connection = psycopg.connect(url, autocommit=True, row_factory=dict_row)
+
+    @contextmanager
+    def tx(self) -> Iterator[psycopg.Connection]:
+        with self.conn.transaction():
+            yield self.conn
+
+    def one(self, sql: str, params: tuple | dict = ()) -> Row | None:
+        return self.conn.execute(sql, params).fetchone()
+
+    def all(self, sql: str, params: tuple | dict = ()) -> list[Row]:
+        return self.conn.execute(sql, params).fetchall()
+
+    # queue
+    def claim(self, limit: int, lock_seconds: int) -> list[Row]:
+        return self.all("select * from private.claim_jobs(%s, %s)", (limit, lock_seconds))
+
+    def done(self, job_id: int) -> None:
+        self.conn.execute("select private.job_done(%s)", (job_id,))
+
+    def retry(self, job_id: int, delay: int, error: str) -> None:
+        self.conn.execute("select private.job_retry(%s, %s, %s)", (job_id, delay, error))
+
+    def enqueue(self, kind: str, pull_request_id: str | None, payload: dict) -> None:
+        self.conn.execute("select private.enqueue_job(%s, %s, %s)", (kind, pull_request_id, json.dumps(payload)))
+
+    # installations and repositories
+    def upsert_installation(self, installation_id: int, login: str, account_type: str) -> None:
+        self.conn.execute(
+            """insert into public.github_installations (installation_id, github_login, github_account_type)
+               values (%s, %s, %s)
+               on conflict (installation_id) do update
+               set github_login = excluded.github_login, deleted_at = null, suspended_at = null""",
+            (installation_id, login, account_type),
+        )
+
+    def mark_installation(self, installation_id: int, column: str, value: datetime | None) -> None:
+        if column not in ("deleted_at", "suspended_at"):
+            raise ValueError(column)
+        self.conn.execute(
+            f"update public.github_installations set {column} = %s where installation_id = %s",  # noqa: S608
+            (value, installation_id),
+        )
+        if column == "deleted_at" and value is not None:
+            self.conn.execute(
+                "update public.repositories set active = false where installation_id = %s", (installation_id,)
+            )
+
+    def upsert_repository(self, installation_id: int, repo: dict) -> None:
+        self.conn.execute(
+            """insert into public.repositories (github_repo_id, installation_id, account_id, full_name, private)
+               values (%s, %s, (select account_id from public.github_installations where installation_id = %s), %s, %s)
+               on conflict (github_repo_id) do update
+               set installation_id = excluded.installation_id, full_name = excluded.full_name,
+                   private = excluded.private, active = true,
+                   account_id = coalesce(public.repositories.account_id, excluded.account_id)""",
+            (repo["id"], installation_id, installation_id, repo["full_name"], bool(repo.get("private", True))),
+        )
+
+    def deactivate_repository(self, github_repo_id: int) -> None:
+        self.conn.execute("update public.repositories set active = false where github_repo_id = %s", (github_repo_id,))
+
+    def repository_by_github_id(self, github_repo_id: int) -> Row | None:
+        return self.one("select * from public.repositories where github_repo_id = %s", (github_repo_id,))
+
+    # pull requests
+    def upsert_pull_request(self, repo: Row, pr: dict) -> Row:
+        state = "merged" if pr.get("merged") else pr.get("state", "open")
+        row = self.one(
+            """insert into public.pull_requests
+                 (repository_id, account_id, business_id, number, title, author_login, html_url, head_sha, base_ref,
+                  is_draft, state)
+               values (%(repo)s, %(account)s, %(business)s, %(number)s, %(title)s, %(author)s, %(url)s, %(sha)s,
+                       %(base)s, %(draft)s, %(state)s)
+               on conflict (repository_id, number) do update
+               set title = excluded.title, html_url = excluded.html_url, head_sha = excluded.head_sha,
+                   base_ref = excluded.base_ref, is_draft = excluded.is_draft, state = excluded.state,
+                   account_id = excluded.account_id, business_id = excluded.business_id
+               returning *""",
+            {
+                "repo": repo["id"],
+                "account": repo["account_id"],
+                "business": repo["business_id"],
+                "number": pr["number"],
+                "title": pr.get("title", "")[:500],
+                "author": pr.get("user", {}).get("login", ""),
+                "url": pr.get("html_url", ""),
+                "sha": pr["head"]["sha"],
+                "base": pr.get("base", {}).get("ref", ""),
+                "draft": bool(pr.get("draft")),
+                "state": state,
+            },
+        )
+        if row is None:
+            raise RuntimeError("upsert returned nothing")
+        return row
+
+    def pr_context(self, pr_id: str) -> Row | None:
+        """The pull request with its repository, installation and business, in one row."""
+        return self.one(
+            """select p.*, r.full_name as repo, r.installation_id, r.default_branch,
+                      b.id as b_id, b.name as b_name, b.plan as b_plan, b.sla_hours as b_sla_hours,
+                      b.sla_fallback as b_sla_fallback, row_to_json(b) as business
+               from public.pull_requests p
+               join public.repositories r on r.id = p.repository_id
+               left join public.businesses b on b.id = p.business_id
+               where p.id = %s""",
+            (pr_id,),
+        )
+
+    def update_pr(self, pr_id: str, **fields: Any) -> None:
+        if not fields:
+            return
+        cols = ", ".join(f"{k} = %({k})s" for k in fields)
+        self.conn.execute(
+            f"update public.pull_requests set {cols} where id = %(id)s",  # noqa: S608
+            {**fields, "id": pr_id},
+        )
+
+    def knowledge(self, business_id: str | None) -> list[Row]:
+        if not business_id:
+            return []
+        return self.all(
+            """select kind, title, body from public.business_knowledge where business_id = %s
+                           order by updated_at desc limit 20""",
+            (business_id,),
+        )
+
+    def last_approval(self, pr_id: str) -> Row | None:
+        return self.one(
+            """select * from public.reviews where pull_request_id = %s
+                           and decision in ('approve', 'approve_with_notes') order by created_at desc limit 1""",
+            (pr_id,),
+        )
+
+    def open_secret_findings(self, pr_id: str) -> int:
+        row = self.one(
+            """select count(*) n from public.findings f
+                          join public.analyses a on a.id = f.analysis_id
+                          where f.pull_request_id = %s and f.tool = 'gitleaks' and f.dismissed_at is null
+                            and a.id = (select id from public.analyses where pull_request_id = %s
+                                        order by created_at desc limit 1)""",
+            (pr_id, pr_id),
+        )
+        return int(row["n"]) if row else 0
+
+    def save_analysis(self, pr: Row, analysis: Analysis) -> str:
+        with self.tx():
+            row = self.one(
+                """insert into public.analyses (pull_request_id, account_id, head_sha, risk_tier, tier_reasons, tools,
+                     tests, files_changed, lines_changed, effort_minutes, ai_model, ai_draft)
+                   values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) returning id""",
+                (
+                    pr["id"],
+                    pr["account_id"],
+                    pr["head_sha"],
+                    analysis.tier.db,
+                    json.dumps([r.to_json() for r in analysis.reasons]),
+                    json.dumps({k: v.to_json() for k, v in analysis.tools.items()}),
+                    json.dumps(analysis.tests),
+                    analysis.files_changed,
+                    analysis.lines_changed,
+                    analysis.effort_minutes,
+                    analysis.ai_model,
+                    analysis.ai_draft,
+                ),
+            )
+            if row is None:
+                raise RuntimeError("insert returned nothing")
+            for f in analysis.findings:
+                self.conn.execute(
+                    """insert into public.findings (analysis_id, pull_request_id, account_id, tool, rule_id, severity,
+                         tier, path, line, title, detail, fix_prompt)
+                       values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+                    (
+                        row["id"],
+                        pr["id"],
+                        pr["account_id"],
+                        f.tool,
+                        f.rule_id,
+                        f.severity,
+                        f.tier.db,
+                        f.path,
+                        f.line,
+                        f.title,
+                        f.detail,
+                        f.fix_prompt,
+                    ),
+                )
+            return str(row["id"])
+
+    # tasks and audit
+    def upsert_task(self, spec: TaskSpec, pr: Row, effort_minutes: int | None = None, notes: str = "") -> None:
+        self.conn.execute(
+            """insert into public.tasks (kind, priority, title, notes, account_id, business_id, pull_request_id,
+                                         due_at, effort_minutes)
+               values (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+               on conflict (pull_request_id, kind) where status <> 'done' do update
+               set priority = least(public.tasks.priority, excluded.priority), title = excluded.title,
+                   due_at = excluded.due_at, effort_minutes = excluded.effort_minutes,
+                   notes = case when excluded.notes = '' then public.tasks.notes else excluded.notes end""",
+            (
+                spec.kind,
+                spec.priority,
+                spec.title,
+                notes,
+                pr["account_id"],
+                pr["business_id"],
+                pr["id"],
+                spec.due_at,
+                effort_minutes,
+            ),
+        )
+
+    def close_tasks(self, pr_id: str, kinds: tuple[str, ...]) -> None:
+        self.conn.execute(
+            """update public.tasks set status = 'done', done_at = now()
+                             where pull_request_id = %s and status <> 'done' and kind = any(%s)""",
+            (pr_id, list(kinds)),
+        )
+
+    def bump_task(self, pr_id: str) -> None:
+        self.conn.execute(
+            """update public.tasks set priority = 0, title = 'URGENT: ' || title
+                             where pull_request_id = %s and status <> 'done' and kind = 'review'
+                               and title not like 'URGENT:%%'""",
+            (pr_id,),
+        )
+
+    def audit(self, account_id: str | None, action: str, detail: dict) -> None:
+        self.conn.execute(
+            "insert into public.audit_log (account_id, action, detail) values (%s, %s, %s)",
+            (account_id, action, json.dumps(detail, default=str)),
+        )
+
+    # decisions and the SLA
+    def review_with_reviewer(self, review_id: str) -> Row | None:
+        return self.one(
+            """select r.*, coalesce(nullif(p.full_name, ''), p.email, 'Rhino Gate') as reviewer
+                           from public.reviews r left join public.profiles p on p.id = r.reviewer_id
+                           where r.id = %s""",
+            (review_id,),
+        )
+
+    def mark_published(self, review_id: str) -> None:
+        self.conn.execute("update public.reviews set published_at = now() where id = %s", (review_id,))
+
+    def held_past_sla(self) -> list[Row]:
+        return self.all("""select p.id from public.pull_requests p
+                           join public.businesses b on b.id = p.business_id
+                           where p.status = 'held' and p.state = 'open' and p.sla_due_at < now()
+                             and b.sla_fallback = 'release_with_warning'""")

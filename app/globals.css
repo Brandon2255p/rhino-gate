@@ -1,0 +1,57 @@
+@import "tailwindcss";
+
+/*
+ * Rhino Gate design tokens. Earth, sand and ochre from the South African style samples; the rhino mark in ink.
+ * Text colours are checked for 4.5:1 on both sand and paper.
+ */
+@theme {
+  --color-sand: #f4ecdf;
+  --color-paper: #fffcf6;
+  --color-ink: #2b1d14;
+  --color-muted: #66513f;
+  --color-line: #e3d5bf;
+  --color-line-strong: #cdb99b;
+  --color-ochre: #b5711f;
+  --color-kraal: #9c3d24;
+  --color-kraal-dark: #7e2f1b;
+  --color-savanna: #4f6b3a;
+  --color-dusk: #2f4a60;
+
+  --color-tone-neutral-bg: #ede3d3;
+  --color-tone-neutral-fg: #5c4a3b;
+  --color-tone-good-bg: #e2eadb;
+  --color-tone-good-fg: #3b5229;
+  --color-tone-warn-bg: #f6e5c8;
+  --color-tone-warn-fg: #74450b;
+  --color-tone-bad-bg: #f5ddd3;
+  --color-tone-bad-fg: #862e17;
+  --color-tone-critical-bg: #9c3d24;
+  --color-tone-critical-fg: #ffffff;
+  --color-tone-info-bg: #dde6ee;
+  --color-tone-info-fg: #2f4a60;
+
+  --font-sans: "Work Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-display: "DM Serif Display", Georgia, serif;
+  --font-mono: ui-monospace, "SF Mono", Menlo, monospace;
+
+  --radius-card: 10px;
+}
+
+html {
+  background: var(--color-sand);
+  color: var(--color-ink);
+}
+
+body {
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+}
+
+:focus-visible {
+  outline: 3px solid var(--color-ochre);
+  outline-offset: 2px;
+}
+
+::selection {
+  background: #f0d3a8;
+}
