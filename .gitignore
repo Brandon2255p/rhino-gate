@@ -1,0 +1,23 @@
+node_modules
+.next
+out
+build
+.env*.local
+.env
+*.tsbuildinfo
+next-env.d.ts
+.DS_Store
+.vercel
+
+# OpenTofu
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+
+# worker
+worker/.venv
+worker/.env
+__pycache__/
+.pytest_cache/
+.ruff_cache/
