@@ -15,7 +15,8 @@ TZ = ZoneInfo("Africa/Johannesburg")
 SEVERITY_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
 FOOTER = (
     "<sub>Rhino Gate: senior review of AI-written code. Findings are expert advice, not a guarantee that the "
-    "code is secure. Your code is read only to review it, under NDA.</sub>"
+    "code is secure. Your code is read only to review it, under NDA. "
+    "Questions: brandon@rhino-gate.com · Rhino Gate, reg. no. 2026/208300/07</sub>"
 )
 
 

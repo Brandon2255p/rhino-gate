@@ -1,7 +1,9 @@
 // The mutual NDA customers accept before any code is connected. Changing the text means a new version: bump
 // NDA_VERSION so everyone accepts the new one (v1_link_installation checks the current version).
 
-export const NDA_VERSION = "2026-12-01";
+import { COMPANY } from "@/lib/company";
+
+export const NDA_VERSION = "2026-12-02";
 
 export const NDA_TITLE = "Mutual non-disclosure and code handling agreement";
 
@@ -14,7 +16,7 @@ export const NDA_SECTIONS: NdaSection[] = [
   {
     heading: "1. Who this is between",
     body: [
-      "Rhino Gate (\"we\", operated by Brandon Piner, Cape Town, South Africa) and the account holder named when accepting (\"you\").",
+      `${COMPANY.name}, a South African private company (registration number ${COMPANY.registrationNumber}), ${COMPANY.location} ("we"), and the account holder named when accepting ("you").`,
       "It covers everything you share with us through Rhino Gate: source code, pull requests, business information, plans and ideas (together, \"Confidential Information\").",
     ],
   },
@@ -62,6 +64,7 @@ export const NDA_SECTIONS: NdaSection[] = [
     body: [
       "A review is expert advice from a senior engineer. It reduces risk; it is not a guarantee that your software is secure or free of defects.",
       "South African law applies.",
+      `Questions, deletion requests or a suspected leak: ${COMPANY.email}.`,
     ],
   },
 ];
