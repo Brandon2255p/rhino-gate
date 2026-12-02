@@ -141,7 +141,8 @@ class Worker:
                 "pr.merged_while_held",
                 {"pull_request_id": pr["id"], "number": pr["number"], "status": status_before},
             )
-        if status_before in ("queued", "analysing", "held", "blocked"):
+        # also a pull request first seen when it closes, which would otherwise sit in "queued" for ever
+        if status_before in (None, "queued", "analysing", "held", "blocked"):
             self.db.update_pr(pr["id"], status="closed")
         if not merged:
             self.db.close_tasks(pr["id"], ("review", "critical", "post_merge_review"))
@@ -217,8 +218,12 @@ class Worker:
     # analysis
     def analyze(self, pr_id: str, head_sha: str | None) -> None:
         ctx = self.db.pr_context(pr_id)
-        if ctx is None or ctx["state"] != "open" or (head_sha and ctx["head_sha"] != head_sha):
-            return  # closed, or a newer commit has its own job
+        if ctx is not None and ctx["state"] != "open":
+            # closed before we got to it: don't leave it looking queued
+            self.db.close_if_pending(pr_id)
+            return
+        if ctx is None or (head_sha and ctx["head_sha"] != head_sha):
+            return  # gone, or a newer commit has its own job
         iid, repo, sha = ctx["installation_id"], ctx["repo"], ctx["head_sha"]
         self.db.update_pr(pr_id, status="analysing")
         check_id = self.gh.create_check(

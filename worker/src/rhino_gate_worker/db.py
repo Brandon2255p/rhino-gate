@@ -131,6 +131,13 @@ class Database:
             (pr_id,),
         )
 
+    def close_if_pending(self, pr_id: str) -> None:
+        """A pull request that closed before it was analysed shows as closed, not queued."""
+        self.conn.execute(
+            "update public.pull_requests set status = 'closed' where id = %s and status in ('queued', 'analysing')",
+            (pr_id,),
+        )
+
     def update_pr(self, pr_id: str, **fields: Any) -> None:
         if not fields:
             return
