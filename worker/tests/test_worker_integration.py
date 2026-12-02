@@ -114,14 +114,30 @@ def fake_checkout(repo, sha, token, workdir):
     yield path
 
 
-def make_worker(db, gh) -> Worker:
+class FakeMailer:
+    def __init__(self):
+        self.sent: list[dict] = []
+        self.fail = 0
+
+    def send(self, *, to, subject, html, text, idempotency_key):
+        if self.fail:
+            self.fail -= 1
+            raise RuntimeError("Resend is down")
+        self.sent.append({"to": to, "subject": subject, "html": html, "text": text, "key": idempotency_key})
+        return f"email-{len(self.sent)}"
+
+
+def make_worker(db, gh, mailer=None) -> Worker:
     settings = Settings(
         github_app_id="1",
         github_private_key="x",
         anthropic_api_key="",
         workdir=str(Path(tempfile.gettempdir()) / "rg-it"),
+        portal_url="https://app.rhino-gate.com",
+        resend_api_key="re_test",
+        staff_emails="brandon@rhino-gate.com",
     )
-    return Worker(db, gh, settings, checkout_fn=fake_checkout, now=lambda: NOW)
+    return Worker(db, gh, settings, checkout_fn=fake_checkout, now=lambda: NOW, mailer=mailer)
 
 
 def deliver(db: Database, event: str, body: dict) -> None:
@@ -179,7 +195,8 @@ def setup(db):
     as_user(db, CUSTOMER, "select public.v1_accept_nda(%s, 'v1', 'Cara Smith')", (account,))
 
     gh = FakeGitHub()
-    worker = make_worker(db, gh)
+    mailer = FakeMailer()
+    worker = make_worker(db, gh, mailer)
     deliver(
         db,
         "installation",
@@ -200,7 +217,7 @@ def setup(db):
         "update public.repositories set business_id = %s where github_repo_id = 1 returning id",
         (business,),
     )
-    return {"db": db, "gh": gh, "worker": worker, "account": account, "business": business}
+    return {"db": db, "gh": gh, "worker": worker, "account": account, "business": business, "mailer": mailer}
 
 
 def run_all(worker: Worker) -> None:
@@ -365,3 +382,89 @@ def test_closed_pull_requests_are_not_left_queued(setup):
         pr = pr_row(db, number)
         assert pr["state"] == "closed" and pr["status"] == "closed", number
     assert all(c["sha"] != "c8" for c in gh.checks.values())  # never analysed
+
+
+def sent_to(mailer, address):
+    return [m for m in mailer.sent if address in m["to"]]
+
+
+def test_alerts_for_holds_criticals_and_decisions(setup):
+    db, gh, worker, mailer = setup["db"], setup["gh"], setup["worker"], setup["mailer"]
+
+    # a hold emails staff once, however many commits follow while it's held
+    gh.files[11] = [ChangedFile("lib/auth/session.ts", "modified", 3, 0, patch("export const ttl = 3600"))]
+    deliver(db, "pull_request", pr_event("opened", 11, "h11a"))
+    run_all(worker)
+    deliver(db, "pull_request", pr_event("synchronize", 11, "h11b"))
+    run_all(worker)
+    held = [m for m in sent_to(mailer, "brandon@rhino-gate.com") if "Review cara/shop#11" in m["subject"]]
+    assert len(held) == 1
+    pr = pr_row(db, 11)
+    assert f"https://app.rhino-gate.com/admin/reviews/{pr['id']}" in held[0]["html"]
+    assert not sent_to(mailer, "cara@x.com")  # founders aren't emailed about ordinary holds
+
+    # the decision goes to the founder, with the reviewer's message, escaped
+    as_user(
+        db, STAFF, "select public.v1_admin_decide(%s, 'request_changes', 'Use <httpOnly> cookies.', 9)", (pr["id"],)
+    )
+    run_all(worker)
+    (decision,) = sent_to(mailer, "cara@x.com")
+    assert decision["subject"] == "Rhino Gate: cara/shop#11 sent back with changes to make"
+    assert "Use &lt;httpOnly&gt; cookies." in decision["html"] and "Use <httpOnly> cookies." in decision["text"]
+    assert f"https://app.rhino-gate.com/app/pulls/{pr['id']}" in decision["text"]
+
+    # a critical finding emails staff and the founder, never the code itself
+    gh.files[12] = [
+        ChangedFile(
+            "app/api/webhooks/stripe/route.ts",
+            "modified",
+            1,
+            1,
+            patch(
+                "const event = JSON.parse(body)",
+                removed=("const event = stripe.webhooks.constructEvent(body, sig, secret)",),
+            ),
+        )
+    ]
+    deliver(db, "pull_request", pr_event("opened", 12, "c12"))
+    run_all(worker)
+    staff = [m for m in sent_to(mailer, "brandon@rhino-gate.com") if "CRITICAL cara/shop#12" in m["subject"]]
+    founder = [m for m in sent_to(mailer, "cara@x.com") if "critical problem in cara/shop#12" in m["subject"]]
+    assert len(staff) == 1 and len(founder) == 1
+    assert "stopped this change from merging" in founder[0]["text"]
+    assert "constructEvent" not in founder[0]["html"] + staff[0]["html"]
+
+    # every email is sent once: idempotency keys are unique and nothing is left in the outbox
+    keys = [m["key"] for m in mailer.sent]
+    assert len(keys) == len(set(keys))
+    assert db.one("select count(*) n from private.email_outbox where sent_at is null")["n"] == 0
+
+
+def test_due_soon_warning_and_retries(setup):
+    db, gh, worker, mailer = setup["db"], setup["gh"], setup["worker"], setup["mailer"]
+    gh.files[13] = [ChangedFile(".github/workflows/deploy.yml", "modified", 1, 0, patch("on: push"))]
+    deliver(db, "pull_request", pr_event("opened", 13, "d13"))
+    run_all(worker)
+    db.conn.execute("update public.pull_requests set sla_due_at = now() + interval '30 minutes' where number = 13")
+    before = len(mailer.sent)
+
+    mailer.fail = 1  # Resend fails once: kept and retried, not lost or doubled
+    worker.sla_sweep()
+    worker.sla_sweep()  # a second sweep in the same window doesn't queue it again
+    assert worker.send_emails() == 1 and len(mailer.sent) == before
+    row = db.one("select * from private.email_outbox where kind = 'staff_due_soon'")
+    assert row["sent_at"] is None and "Resend is down" in row["last_error"]
+
+    db.conn.execute("update private.email_outbox set next_attempt_at = now() where id = %s", (row["id"],))
+    worker.send_emails()
+    (warning,) = mailer.sent[before:]
+    assert warning["subject"] == "[Rhino Gate] Due within the hour: cara/shop#13"
+    assert "released and the review moves to after merge" in warning["text"]
+
+
+def test_no_emails_without_resend(db):
+    gh = FakeGitHub()
+    worker = make_worker(db, gh, mailer=None)
+    assert worker.send_emails() == 0
+    worker.sla_sweep()
+    assert db.one("select count(*) n from private.email_outbox")["n"] == 0

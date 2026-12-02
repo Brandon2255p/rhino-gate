@@ -16,6 +16,8 @@ src/rhino_gate_worker/
 │   └── engine.py       combines them into one tier
 ├── decide.py           plan × tier → status, check run, task (pure)
 ├── report.py           the PR summary comment and check output (pure)
+├── alerts.py           the alert emails to staff and founders (pure)
+├── mailer.py           sending them through Resend
 ├── github.py           app JWT, installation tokens, REST calls
 ├── checkout.py         throwaway shallow checkout of one commit
 └── db.py               every query

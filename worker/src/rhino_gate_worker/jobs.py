@@ -9,6 +9,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any
 
+from . import alerts
 from .analysis import engine, repo_config
 from .analysis.model import ChangedFile, Tier
 from .analysis.rules import path_reasons
@@ -17,7 +18,8 @@ from .config import Settings
 from .db import Database, Row
 from .decide import TaskSpec, decide
 from .github import GitHub404, GitHubApp, GitHubError
-from .report import check_output, decision_comment, headline, summary_comment
+from .mailer import Mailer
+from .report import check_output, decision_comment, headline, summary_comment, visible
 
 log = logging.getLogger("rhino_gate.worker")
 CONFIG_FILE = ".rhinogate.yml"
@@ -38,8 +40,10 @@ class Worker:
         analyser: Callable[..., Any] = engine.analyse,
         checkout_fn: Callable[..., Any] = checkout,
         now: Callable[[], datetime] = utcnow,
+        mailer: Mailer | None = None,
     ):
         self.db, self.gh, self.settings = db, gh, settings
+        self.mailer = mailer  # None: alerts aren't emailed
         self.analyser, self.checkout_fn, self.now = analyser, checkout_fn, now
 
     # the loop
@@ -55,7 +59,7 @@ class Worker:
             except Exception as e:  # noqa: BLE001 - every failure is retried with backoff
                 log.exception("job %s (%s) failed", job["id"], job["kind"])
                 self.db.retry(job["id"], min(60 * job["attempts"] ** 2, 3600), f"{type(e).__name__}: {e}")
-        return len(jobs)
+        return len(jobs) + self.send_emails()
 
     def handle(self, job: Row) -> None:
         payload = job["payload"] or {}
@@ -136,6 +140,19 @@ class Worker:
                 "post_merge_review", 0, f"Merged while {status_before}: #{pr['number']} {pr['title']}", self.now()
             )
             self.db.upsert_task(spec, pr)
+            ctx = self.db.pr_context(str(pr["id"]))
+            if ctx:
+                self._email(
+                    f"merged-while-held:{pr['id']}",
+                    "staff_merged_while_held",
+                    self.settings.staff_email_list,
+                    alerts.staff_merged_while_held(
+                        self.settings.portal_url,
+                        self._ref(ctx),
+                        status_before=status_before,
+                        link=self._staff_link(ctx),
+                    ),
+                )
             self.db.audit(
                 pr["account_id"],
                 "pr.merged_while_held",
@@ -272,8 +289,11 @@ class Worker:
         if outcome.status == "held":
             fields |= {"held_at": ctx["held_at"] or self.now(), "sla_due_at": outcome.sla_due_at}
         self.db.update_pr(pr_id, **fields)
-        if outcome.task:
+        task = (
             self.db.upsert_task(outcome.task, ctx, analysis.effort_minutes, analysis.ai_summary or "")
+            if outcome.task
+            else None
+        )
         if outcome.status in ("passed", "approved"):
             self.db.close_tasks(pr_id, ("review",))
 
@@ -290,6 +310,8 @@ class Worker:
             iid, repo, ctx["number"], summary_comment(analysis, outcome, portal), ctx["summary_comment_id"]
         )
         self.db.update_pr(pr_id, summary_comment_id=comment_id)
+        if task is not None and outcome.task is not None:
+            self._alert_outcome(ctx, analysis, outcome, outcome.task.kind, task)
         self.db.audit(
             ctx["account_id"],
             "analysis.completed",
@@ -344,10 +366,39 @@ class Worker:
             )
         self.gh.comment(iid, repo, ctx["number"], decision_comment(decision, review["body"] or "", review["reviewer"]))
         self.db.mark_published(review_id)
+        self._email(
+            f"decision:{review_id}",
+            "founder_decision",
+            self.db.account_emails(ctx["account_id"]),
+            alerts.founder_decision(
+                self.settings.portal_url,
+                self._ref(ctx),
+                decision=decision,
+                reviewer=review["reviewer"],
+                body=review["body"] or "",
+                link=self._founder_link(ctx),
+            ),
+        )
         self.db.audit(ctx["account_id"], "review.published", {"pull_request_id": pr_id, "review_id": review_id})
 
     # the SLA
     def sla_sweep(self) -> int:
+        for row in self.db.held_due_soon(self.settings.due_soon_minutes):
+            ctx = self.db.pr_context(str(row["id"]))
+            if ctx is None:
+                continue
+            self._email(
+                f"due-soon:{row['id']}:{row['sla_due_at'].isoformat()}",
+                "staff_due_soon",
+                self.settings.staff_email_list,
+                alerts.staff_due_soon(
+                    self.settings.portal_url,
+                    self._ref(ctx),
+                    due=row["sla_due_at"],
+                    releases=row["sla_fallback"] == "release_with_warning",
+                    link=self._staff_link(ctx),
+                ),
+            )
         released = 0
         for row in self.db.held_past_sla():
             ctx = self.db.pr_context(str(row["id"]))
@@ -375,6 +426,93 @@ class Worker:
                 "senior review will still happen and any problems will come back to you.",
             )
             self.db.update_pr(ctx["id"], status="released")
+            self._email(
+                f"released:{ctx['id']}:{ctx['sla_due_at'].isoformat() if ctx['sla_due_at'] else ''}",
+                "staff_released",
+                self.settings.staff_email_list,
+                alerts.staff_released(self.settings.portal_url, self._ref(ctx), link=self._staff_link(ctx)),
+            )
             self.db.audit(ctx["account_id"], "pr.released", {"pull_request_id": ctx["id"], "number": ctx["number"]})
             released += 1
         return released
+
+    # alert emails: queued in the database with the event, sent by the loop (send_emails)
+    def _ref(self, ctx: Row) -> alerts.PullRef:
+        return alerts.PullRef(ctx["repo"], ctx["number"], ctx["title"], ctx.get("b_name") or "")
+
+    def _staff_link(self, ctx: Row) -> str:
+        return f"{self.settings.portal_url.rstrip('/')}/admin/reviews/{ctx['id']}"
+
+    def _founder_link(self, ctx: Row) -> str:
+        return f"{self.settings.portal_url.rstrip('/')}/app/pulls/{ctx['id']}"
+
+    def _email(self, key: str, kind: str, to: list[str], email: alerts.Email) -> None:
+        if self.mailer is None:
+            return
+        self.db.queue_email(key, kind, to, email.subject, email.html, email.text)
+
+    def _alert_outcome(self, ctx: Row, analysis: Any, outcome: Any, task_kind: str, task: Row) -> None:
+        portal, pr, staff = self.settings.portal_url, self._ref(ctx), self.settings.staff_email_list
+        if task_kind == "review":
+            # one email per hold: the open review task's id stays the same across new commits
+            self._email(
+                f"held:{task['id']}",
+                "staff_held",
+                staff,
+                alerts.staff_held(
+                    portal,
+                    pr,
+                    tier=analysis.tier.label,
+                    headline=headline(analysis),
+                    due=outcome.sla_due_at,
+                    effort_minutes=analysis.effort_minutes,
+                    link=self._staff_link(ctx),
+                ),
+            )
+        elif task_kind == "critical":
+            findings = [
+                alerts.FindingLine(f.severity, f.title, f"{f.path}:{f.line}" if f.line else f.path)
+                for f in visible(analysis.findings)
+                if f.severity in ("critical", "high")
+            ]
+            blocked = outcome.status == "blocked"
+            key = f"critical:{ctx['id']}:{ctx['head_sha']}"
+            self._email(
+                f"staff-{key}",
+                "staff_critical",
+                staff,
+                alerts.staff_critical(
+                    portal,
+                    pr,
+                    headline=headline(analysis),
+                    blocked=blocked,
+                    findings=findings,
+                    link=self._staff_link(ctx),
+                ),
+            )
+            self._email(
+                f"founder-{key}",
+                "founder_critical",
+                self.db.account_emails(ctx["account_id"]),
+                alerts.founder_critical(portal, pr, blocked=blocked, findings=findings, link=self._founder_link(ctx)),
+            )
+
+    def send_emails(self, limit: int = 10) -> int:
+        """Send due alert emails. Failures retry with backoff; Resend's idempotency key stops double sends."""
+        if self.mailer is None:
+            return 0
+        rows = self.db.claim_emails(limit)
+        for row in rows:
+            try:
+                provider_id = self.mailer.send(
+                    to=list(row["to_addresses"]),
+                    subject=row["subject"],
+                    html=row["html"],
+                    text=row["body_text"],
+                    idempotency_key=row["dedupe_key"],
+                )
+                self.db.email_sent(row["id"], provider_id)
+            except Exception as e:  # noqa: BLE001 - retried with backoff, and logged
+                log.warning("email %s (%s) failed: %s", row["id"], row["kind"], e)
+                self.db.email_failed(row["id"], f"{type(e).__name__}: {e}", min(60 * 2 ** row["attempts"], 3600))
+        return len(rows)
