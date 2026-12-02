@@ -2,7 +2,8 @@ import { createHmac } from "node:crypto";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("server-only", () => ({}));
-const { verifyWebhookSignature, signInstallState, readInstallState, appInstallUrl } = await import("./index");
+const { verifyWebhookSignature, signInstallState, readInstallState, appInstallUrl, signAuthorizeState, readAuthorizeState, userAuthorizeUrl } =
+  await import("./index");
 
 describe("webhook signatures", () => {
   const body = '{"action":"opened"}';
@@ -39,5 +40,37 @@ describe("install state", () => {
   });
   it("builds the install link", () => {
     expect(appInstallUrl("abc")).toBe("https://github.com/apps/rhino-gate/installations/new?state=abc");
+  });
+});
+
+describe("sign-in state when the app was already installed", () => {
+  beforeEach(() => {
+    process.env.GITHUB_STATE_SECRET = "state-key";
+    process.env.GITHUB_APP_CLIENT_ID = "Iv-test";
+  });
+
+  it("carries the account and installation for the same person within the hour", () => {
+    const state = signAuthorizeState("acc-1", 42, "user-1", 1_000);
+    expect(readAuthorizeState(state, "user-1", 1_000 + 59 * 60_000)).toEqual({ accountId: "acc-1", installationId: 42 });
+  });
+  it("refuses another person, an old state, a tampered one and an install state", () => {
+    const state = signAuthorizeState("acc-1", 42, "user-1", 1_000);
+    expect(readAuthorizeState(state, "user-2", 1_000)).toBeNull();
+    expect(readAuthorizeState(state, "user-1", 1_000 + 61 * 60_000)).toBeNull();
+    const sig = state.split(".")[1];
+    const forged = Buffer.from(JSON.stringify({ a: "acc-1", i: 43, u: "user-1", t: 1_000 })).toString("base64url");
+    expect(readAuthorizeState(`${forged}.${sig}`, "user-1", 1_000)).toBeNull();
+    // the two kinds of state are signed differently, so one can't stand in for the other
+    expect(readAuthorizeState(signInstallState("acc-1", "user-1", 1_000), "user-1", 1_000)).toBeNull();
+    expect(readInstallState(state, "user-1", 1_000)).toBeNull();
+  });
+  it("builds GitHub's sign-in link back to the setup route", () => {
+    const url = new URL(userAuthorizeUrl("abc", "https://app.rhino-gate.com/api/github/setup"));
+    expect(url.origin + url.pathname).toBe("https://github.com/login/oauth/authorize");
+    expect(Object.fromEntries(url.searchParams)).toEqual({
+      client_id: "Iv-test",
+      redirect_uri: "https://app.rhino-gate.com/api/github/setup",
+      state: "abc",
+    });
   });
 });
