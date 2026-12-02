@@ -4,19 +4,23 @@ import type {
   BoardScreen,
   BusinessProfile,
   BusinessScreen,
+  CodeSnapshot,
   ConnectScreen,
   CustomerRow,
   HomeScreen,
   KnowledgeKind,
+  LineComment,
   Me,
   Plan,
   PullDetail,
   PullSummary,
+  RepoFile,
   ReviewDecision,
   ReviewScreen,
   TaskKind,
   TaskStatus,
 } from "@/lib/models";
+import { STUB_CODE, STUB_REPO_FILES } from "./code";
 import { seed, STUB_USER, type StubPull, type StubState } from "./seed";
 
 // In-memory data for the life of the dev server (USE_STUB_DATABASE=true). Any 6-digit code signs in; 000000 fails,
@@ -258,12 +262,12 @@ export class StubServerBackend implements ServerBackendService {
     };
   }
 
-  async decide(pullId: string, decision: ReviewDecision, body: string, minutes: number | null) {
+  async decide(pullId: string, decision: ReviewDecision, body: string, minutes: number | null, lineComments: LineComment[]) {
     await wait();
     const s = state();
     const p = s.pulls.find((x) => x.id === pullId);
     if (!p) throw new UserFacingError("No such pull request");
-    log("decide", pullId, decision, minutes);
+    log("decide", pullId, decision, minutes, `${lineComments.length} line comment(s)`);
     s.reviews.unshift({
       pullId,
       id: id("rv"),
@@ -278,6 +282,22 @@ export class StubServerBackend implements ServerBackendService {
     s.tasks.forEach((t) => {
       if (t.pullRequestId === pullId && t.status !== "done") t.status = "done";
     });
+  }
+
+  async codeSnapshot(pullId: string): Promise<CodeSnapshot | null> {
+    await wait();
+    log("code viewed", pullId);
+    return STUB_CODE[pullId] ?? null;
+  }
+
+  async openFile(pullId: string, path: string): Promise<RepoFile> {
+    await wait(400); // the worker fetches it
+    const snapshot = STUB_CODE[pullId];
+    if (!snapshot) throw new UserFacingError("No code captured for this pull request yet");
+    if (!snapshot.tree.includes(path)) throw new UserFacingError("That file isn't in the repository at this commit");
+    log("file opened", pullId, path);
+    const content = STUB_REPO_FILES[path] ?? "";
+    return path.endsWith(".png") ? { path, status: "binary", content: null } : { path, status: "ready", content };
   }
 
   async setTaskStatus(taskId: string, status: TaskStatus) {

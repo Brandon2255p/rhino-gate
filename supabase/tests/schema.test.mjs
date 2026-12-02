@@ -175,6 +175,31 @@ check("Cara can read the decision", (await rows("cara", "select * from public.re
 check("audit log shows it to Cara", (await rows("cara", "select action from public.audit_log where action = 'review.decided'")).length === 1);
 check("Eve's audit log has none of it", (await rows("eve", "select * from public.audit_log where account_id = $1", [accC])).length === 0);
 
+// the code view: staff only, every read audited, files only from the snapshot's commit
+await admin(
+  `insert into private.review_snapshots (pull_request_id, head_sha, files, tree)
+   values ($1, 'abc123', '[{"path": "app/pay.ts", "patch": "@@ -0,0 +1 @@\\n+pay()"}]', array['app/pay.ts', 'lib/db.ts'])`,
+  [prId],
+);
+await fails("customers can't read the snapshot tables", "cara", "select * from private.review_snapshots", [], /permission denied/);
+await fails("customers can't read code through the staff function", "cara", "select public.v1_admin_review_snapshot($1)", [prId], /staff/);
+const snap = (await one("brandon", "select public.v1_admin_review_snapshot($1) s", [prId])).s;
+check("staff read the snapshot", snap.head_sha === "abc123" && snap.files[0].path === "app/pay.ts" && snap.tree.length === 2);
+check("the read is in Cara's audit log", (await rows("cara", "select 1 from public.audit_log where action = 'code.viewed'")).length === 1);
+const req = (await one("brandon", "select public.v1_admin_request_file($1, 'lib/db.ts') f", [prId])).f;
+check("a file request is queued for the worker", req.status === "pending");
+check("the worker can claim it", (await admin("select * from private.claim_file_requests(5)")).rows.length === 1);
+await fails("only files in the repository", "brandon", "select public.v1_admin_request_file($1, 'secrets.txt')", [prId], /isn't in the repository/);
+await fails("no path tricks", "brandon", "select public.v1_admin_request_file($1, '../x')", [prId], /Not a file path/);
+await fails("customers can't open files either", "cara", "select public.v1_admin_request_file($1, 'lib/db.ts')", [prId], /staff/);
+await fails(
+  "line comments need a path, a line and text",
+  "brandon",
+  `select public.v2_admin_decide($1, 'approve', '', null, '[{"path": "app/pay.ts", "body": "no line"}]')`,
+  [prId],
+  /needs a path, a line number/,
+);
+
 // task board moves
 const taskId = (await one("brandon", "select public.v1_admin_add_task('Onboarding call with Cara', 'onboarding', $1) id", [bizC])).id;
 await as("brandon", "select public.v1_admin_set_task_status($1, 'in_progress')", [taskId]);

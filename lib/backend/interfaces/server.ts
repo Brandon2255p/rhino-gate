@@ -2,13 +2,16 @@ import type {
   BoardScreen,
   BusinessProfile,
   BusinessScreen,
+  CodeSnapshot,
   ConnectScreen,
   CustomerRow,
   HomeScreen,
   KnowledgeKind,
+  LineComment,
   Me,
   Plan,
   PullDetail,
+  RepoFile,
   ReviewDecision,
   ReviewScreen,
   TaskKind,
@@ -47,7 +50,11 @@ export interface ServerBackendService {
   // staff
   board(): Promise<BoardScreen>;
   reviewScreen(pullId: string): Promise<ReviewScreen | null>;
-  decide(pullId: string, decision: ReviewDecision, body: string, minutes: number | null): Promise<void>;
+  decide(pullId: string, decision: ReviewDecision, body: string, minutes: number | null, lineComments: LineComment[]): Promise<void>;
+  /** Staff: the code captured at the analysed commit (null if none); every call is in the customer's audit log. */
+  codeSnapshot(pullId: string): Promise<CodeSnapshot | null>;
+  /** Staff: any file at the snapshot's commit. "pending" until the worker has fetched it: call again. */
+  openFile(pullId: string, path: string): Promise<RepoFile>;
   setTaskStatus(taskId: string, status: TaskStatus): Promise<void>;
   addTask(title: string, kind: TaskKind, businessId: string | null, dueAt: string | null, notes: string): Promise<void>;
   customers(): Promise<CustomerRow[]>;

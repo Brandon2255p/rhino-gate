@@ -1,4 +1,4 @@
--- A human decision on a pull request at one commit. Written only by v1_admin_decide; the worker publishes it to
+-- A human decision on a pull request at one commit. Written only by v1/v2_admin_decide; the worker publishes it to
 -- GitHub (check run + comment) and sets published_at.
 
 create table public.reviews (
@@ -11,6 +11,8 @@ create table public.reviews (
   body text not null default '' check (length(body) <= 30000),
   -- minutes the reviewer spent, for refitting the effort estimate (docs/plan.md)
   minutes_spent integer check (minutes_spent between 0 and 600),
+  -- comments on lines of the change [{path, line, body}], posted on GitHub as a pull request review (v2_admin_decide)
+  line_comments jsonb not null default '[]' check (jsonb_typeof(line_comments) = 'array'),
   published_at timestamptz,
   created_at timestamptz not null default now()
 );

@@ -46,6 +46,21 @@ await (async () => {
   await p.goto(base + '/app'); ok('home lists the new business', (await p.textContent('body')).includes('Vending OS'));
   // staff decision
   await p.goto(base + '/admin/reviews/pr-1');
+  // the code: the risky diff with its finding, a line comment, and any other file for context
+  await p.waitForSelector('text=Payment notification isn\'t verified');
+  ok('code view shows the risky diff', (await p.textContent('body')).includes('await db.from("orders").update'));
+  await p.getByRole('button', { name: '14', exact: true }).first().click();
+  await p.getByLabel('Comment on line 14').fill('Verify the ITN before marking the order paid.');
+  await p.click('button:has-text("Add comment")');
+  ok('line comment added', await p.isVisible('text=Verify the ITN before marking the order paid.'));
+  ok('the decision button counts it', await p.isVisible('button:has-text("with 1 line comment")'));
+  await p.click('button:has-text("Remove")');
+  ok('line comment removed', !(await p.isVisible('text=Verify the ITN before marking the order paid.')));
+  await p.click('[role=tab]:has-text("Browse the repository")');
+  await p.click('button:has-text("admin.ts")');
+  await p.waitForSelector('text=SUPABASE_SECRET_KEY');
+  ok('any repository file opens', true);
+  await p.click('[role=tab]:has-text("Changes")');
   await p.click('button:has-text("Start from the AI draft")');
   ok('AI draft fills the message', (await p.inputValue('#body')).includes('PayFast'));
   await p.check('input[name=decision] >> nth=2'); await p.fill('#body', '');
