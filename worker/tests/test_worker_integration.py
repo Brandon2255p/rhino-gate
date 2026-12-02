@@ -349,3 +349,19 @@ def test_scan_plan_is_advisory(setup):
     run_all(worker)
     pr = pr_row(db, 6)
     assert pr["status"] == "passed" and gh.checks[pr["check_run_id"]]["conclusion"] == "neutral"
+
+
+def test_closed_pull_requests_are_not_left_queued(setup):
+    db, gh, worker = setup["db"], setup["gh"], setup["worker"]
+    # first seen when it closes (it was opened before the app was installed)
+    deliver(db, "pull_request", pr_event("closed", 7, "c7", pr={"state": "closed"}))
+    # opened, then closed before the worker got to the analysis
+    gh.files[8] = [ChangedFile("lib/auth/x.ts", "modified", 1, 0, patch("x"))]
+    deliver(db, "pull_request", pr_event("opened", 8, "c8"))
+    worker.run_once(limit=1)
+    deliver(db, "pull_request", pr_event("closed", 8, "c8", pr={"state": "closed"}))
+    run_all(worker)
+    for number in (7, 8):
+        pr = pr_row(db, number)
+        assert pr["state"] == "closed" and pr["status"] == "closed", number
+    assert all(c["sha"] != "c8" for c in gh.checks.values())  # never analysed
