@@ -220,15 +220,17 @@ class Database:
             return str(row["id"])
 
     # tasks and audit
-    def upsert_task(self, spec: TaskSpec, pr: Row, effort_minutes: int | None = None, notes: str = "") -> None:
-        self.conn.execute(
+    def upsert_task(self, spec: TaskSpec, pr: Row, effort_minutes: int | None = None, notes: str = "") -> Row:
+        """The open task of this kind for the pull request, created or updated: {id, created}."""
+        return self.one(
             """insert into public.tasks (kind, priority, title, notes, account_id, business_id, pull_request_id,
                                          due_at, effort_minutes)
                values (%s, %s, %s, %s, %s, %s, %s, %s, %s)
                on conflict (pull_request_id, kind) where status <> 'done' do update
                set priority = least(public.tasks.priority, excluded.priority), title = excluded.title,
                    due_at = excluded.due_at, effort_minutes = excluded.effort_minutes,
-                   notes = case when excluded.notes = '' then public.tasks.notes else excluded.notes end""",
+                   notes = case when excluded.notes = '' then public.tasks.notes else excluded.notes end
+               returning id, (xmax = 0) as created""",
             (
                 spec.kind,
                 spec.priority,
@@ -255,6 +257,54 @@ class Database:
                              where pull_request_id = %s and status <> 'done' and kind = 'review'
                                and title not like 'URGENT:%%'""",
             (pr_id,),
+        )
+
+    # alert emails (private.email_outbox)
+    def queue_email(self, key: str, kind: str, to: list[str], subject: str, html: str, text: str) -> bool:
+        """Queue an email once per key. False when it was already queued (or there's nobody to send it to)."""
+        if not to:
+            return False
+        row = self.one(
+            """insert into private.email_outbox (dedupe_key, kind, to_addresses, subject, html, body_text)
+               values (%s, %s, %s, %s, %s, %s) on conflict (dedupe_key) do nothing returning id""",
+            (key, kind, to, subject, html, text),
+        )
+        return row is not None
+
+    def claim_emails(self, limit: int) -> list[Row]:
+        return self.all("select * from private.claim_emails(%s)", (limit,))
+
+    def email_sent(self, email_id: int, provider_id: str) -> None:
+        self.conn.execute(
+            "update private.email_outbox set sent_at = now(), provider_id = %s, last_error = null where id = %s",
+            (provider_id, email_id),
+        )
+
+    def email_failed(self, email_id: int, error: str, retry_seconds: int) -> None:
+        self.conn.execute(
+            """update private.email_outbox set last_error = %s, next_attempt_at = now() + make_interval(secs => %s)
+               where id = %s""",
+            (error[:1000], retry_seconds, email_id),
+        )
+
+    def account_emails(self, account_id: str | None) -> list[str]:
+        """Everyone in the customer's account: who hears about critical findings and decisions."""
+        if not account_id:
+            return []
+        rows = self.all(
+            """select distinct u.email from public.account_members m join auth.users u on u.id = m.profile_id
+               where m.account_id = %s and u.email is not null order by u.email""",
+            (account_id,),
+        )
+        return [r["email"] for r in rows]
+
+    def held_due_soon(self, within_minutes: int) -> list[Row]:
+        return self.all(
+            """select p.id, p.sla_due_at, b.sla_fallback from public.pull_requests p
+               join public.businesses b on b.id = p.business_id
+               where p.status = 'held' and p.state = 'open'
+                 and p.sla_due_at > now() and p.sla_due_at <= now() + make_interval(mins => %s)""",
+            (within_minutes,),
         )
 
     def audit(self, account_id: str | None, action: str, detail: dict) -> None:

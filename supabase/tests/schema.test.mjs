@@ -111,6 +111,27 @@ check("a retried job comes back", (await admin("select * from private.claim_jobs
 await admin("select private.job_done($1)", [claimed[0].id]);
 check("a done job is gone", (await admin("select * from private.claim_jobs(10, 0)")).rows.length === 0);
 
+// alert emails: private, queued once per key, claimed once
+await fails("customers can't read queued emails", "cara", "select * from private.email_outbox", [], /permission denied/);
+const queueEmail = (key) =>
+  admin(
+    `insert into private.email_outbox (dedupe_key, kind, to_addresses, subject, html, body_text)
+     values ($1, 'staff_held', array['brandon@rhino-gate.com'], 's', 'h', 't') on conflict (dedupe_key) do nothing returning id`,
+    [key],
+  );
+check("an email is queued", (await queueEmail("held:1")).rows.length === 1);
+check("the same alert isn't queued twice", (await queueEmail("held:1")).rows.length === 0);
+check("an email is claimed", (await admin("select * from private.claim_emails(10)")).rows.length === 1);
+check("a claimed email isn't claimed twice", (await admin("select * from private.claim_emails(10)")).rows.length === 0);
+try {
+  await admin(
+    "insert into private.email_outbox (dedupe_key, kind, to_addresses, subject, html, body_text) values ('x', 'k', '{}', 's', 'h', 't')",
+  );
+  check("an email needs a recipient", false, "expected an error");
+} catch (e) {
+  check("an email needs a recipient", /check constraint/.test(e.message), e.message);
+}
+
 // installations: the worker records it, the customer links it
 await admin(`insert into public.github_installations (installation_id, github_login) values (101, 'cara-gh')`);
 await admin(`insert into public.github_installations (installation_id, github_login, created_at) values (102, 'old', now() - interval '3 days')`);

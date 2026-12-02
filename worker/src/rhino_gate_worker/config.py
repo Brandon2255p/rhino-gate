@@ -25,6 +25,16 @@ class Settings(BaseSettings):
     # where customers manage businesses; linked from PR comments
     portal_url: str = "http://localhost:3000"
 
+    # alert emails through Resend: optional, nothing is emailed without a key
+    resend_api_key: str = ""
+    email_from: str = "Rhino Gate <alerts@rhino-gate.com>"
+    staff_emails: str = ""  # comma-separated: who hears about holds, critical findings and deadlines
+    due_soon_minutes: int = 60
+
+    @property
+    def staff_email_list(self) -> list[str]:
+        return [e.strip() for e in self.staff_emails.split(",") if e.strip()]
+
     poll_seconds: float = 5.0
     lock_seconds: int = 600
     sla_sweep_seconds: int = 60

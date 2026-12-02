@@ -40,12 +40,34 @@ the repo root. Environment:
   schema, which the API doesn't expose)
 - `RG_GITHUB_APP_ID`, `RG_GITHUB_PRIVATE_KEY` (paste the PEM; `\n` for newlines is fine)
 - `RG_ANTHROPIC_API_KEY` (optional), `RG_PORTAL_URL=https://app.rhino-gate.com`
+- Alert emails (optional): `RG_RESEND_API_KEY`, `RG_EMAIL_FROM=Rhino Gate <alerts@rhino-gate.com>`,
+  `RG_STAFF_EMAILS=brandon@rhino-gate.com` (see below)
 
 One container is enough to start; run more and they share the queue safely (`for update skip locked`). Check it with
 `docker exec <container> rhino-gate-worker check`.
 
 The worker runs customer code's tooling only, never the code itself, as an unprivileged user. Running customers'
 tests and coverage (next step in `docs/plan.md`) needs a sandbox per job with no network after install.
+
+### Alert emails (Resend)
+
+1. In Resend, **Domains → Add domain** `rhino-gate.com` and add the DNS records it shows (SPF, DKIM, and the MX for
+   bounces) at your DNS provider. Wait for **Verified**.
+2. **API Keys → Create**, permission **Sending access**, domain `rhino-gate.com`. Put it in Coolify as
+   `RG_RESEND_API_KEY` and restart the worker; its first log line says where alerts go.
+
+| Email | To | When |
+|---|---|---|
+| Held for your review (once per hold, with the deadline) | `RG_STAFF_EMAILS` | a pull request is held |
+| Critical | staff and everyone in the customer's account | T4: blocked, or critical on Scan / an unassigned repo |
+| Due within the hour | staff | a hold is an hour from its review window |
+| Released after the window / merged while held | staff | the SLA sweep releases a hold, or it's merged anyway |
+| Your change was approved / sent back | everyone in the customer's account | a staff decision is published |
+
+Emails are written to `private.email_outbox` in the same step as the event and sent by the worker's loop: a failure
+retries with backoff, and the outbox key doubles as Resend's idempotency key, so nothing is sent twice. They carry
+titles, finding names and links, never code. The same Resend domain can send Supabase's sign-in emails: Supabase →
+Authentication → Emails → SMTP, host `smtp.resend.com`, port 465, user `resend`, password a Resend API key.
 
 ## 5. Try it on your own businesses
 
