@@ -2,6 +2,7 @@ import Link from "next/link";
 import type { ReactNode } from "react";
 import { Band, Logo } from "@/components/brand/logo";
 import { cn } from "@/components/ui/cn";
+import { COMPANY } from "@/lib/company";
 
 export interface NavItem {
   href: string;
@@ -56,20 +57,32 @@ export function AppShell({
         </div>
       </header>
       <main className="mx-auto w-full max-w-6xl flex-1 px-4 py-8 sm:px-6 sm:py-10">{children}</main>
-      <footer className="border-t border-line">
-        <div className="mx-auto flex max-w-6xl flex-wrap justify-between gap-2 px-4 py-5 text-sm text-muted sm:px-6">
-          <span>Rhino Gate · Cape Town, South Africa</span>
-          <span className="flex gap-4">
-            <Link href="/nda" className="underline-offset-2 hover:underline">
-              NDA
-            </Link>
-            <Link href="/what-you-get" className="underline-offset-2 hover:underline">
-              What you get
-            </Link>
-          </span>
-        </div>
-      </footer>
+      <SiteFooter className="max-w-6xl" />
     </div>
+  );
+}
+
+/** Company details and links, at the bottom of every page */
+export function SiteFooter({ className }: { className?: string }) {
+  return (
+    <footer className="border-t border-line">
+      <div className={cn("mx-auto flex flex-wrap justify-between gap-x-6 gap-y-2 px-4 py-5 text-sm text-muted sm:px-6", className)}>
+        <span>
+          {COMPANY.name} · Reg. no. {COMPANY.registrationNumber} · {COMPANY.location}
+        </span>
+        <span className="flex flex-wrap gap-x-4 gap-y-1">
+          <a href={`mailto:${COMPANY.email}`} className="underline-offset-2 hover:underline">
+            {COMPANY.email}
+          </a>
+          <Link href="/nda" className="underline-offset-2 hover:underline">
+            NDA
+          </Link>
+          <Link href="/what-you-get" className="underline-offset-2 hover:underline">
+            What you get
+          </Link>
+        </span>
+      </div>
+    </footer>
   );
 }
 
@@ -103,6 +116,7 @@ export function PublicShell({ children, wide = false }: { children: ReactNode; w
         </Link>
       </header>
       <main className={cn("mx-auto w-full flex-1 px-4 pb-16 sm:px-6", wide ? "max-w-5xl" : "max-w-xl")}>{children}</main>
+      <SiteFooter className="max-w-5xl" />
       <Band />
     </div>
   );

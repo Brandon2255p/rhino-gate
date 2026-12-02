@@ -39,7 +39,7 @@ the repo root. Environment:
 - `RG_DATABASE_URL`: the Supabase **session pooler** connection string as `postgres` (the worker uses the private
   schema, which the API doesn't expose)
 - `RG_GITHUB_APP_ID`, `RG_GITHUB_PRIVATE_KEY` (paste the PEM; `\n` for newlines is fine)
-- `RG_ANTHROPIC_API_KEY` (optional), `RG_PORTAL_URL=https://rhino-gate.com`
+- `RG_ANTHROPIC_API_KEY` (optional), `RG_PORTAL_URL=https://app.rhino-gate.com`
 
 One container is enough to start; run more and they share the queue safely (`for update skip locked`). Check it with
 `docker exec <container> rhino-gate-worker check`.
