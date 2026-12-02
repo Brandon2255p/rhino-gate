@@ -68,6 +68,41 @@ export function readPending(value: string | undefined, userId: string, now = Dat
   }
 }
 
+/**
+ * When the app is already installed, GitHub returns from the install page as an update, without an OAuth `code`.
+ * We then send the person through GitHub's sign-in once to get one; this signed `state` carries the account and
+ * installation across that round trip.
+ */
+export function signAuthorizeState(accountId: string, installationId: number, userId: string, now = Date.now()): string {
+  const payload = Buffer.from(JSON.stringify({ a: accountId, i: installationId, u: userId, t: now })).toString("base64url");
+  return `${payload}.${createHmac("sha256", stateKey()).update("authorize." + payload).digest("base64url")}`;
+}
+
+export function readAuthorizeState(state: string, userId: string, now = Date.now()): { accountId: string; installationId: number } | null {
+  const [payload, sig] = state.split(".");
+  if (!payload || !sig) return null;
+  const expected = createHmac("sha256", stateKey()).update("authorize." + payload).digest("base64url");
+  if (expected.length !== sig.length || !timingSafeEqual(Buffer.from(expected), Buffer.from(sig))) return null;
+  try {
+    const d = JSON.parse(Buffer.from(payload, "base64url").toString()) as { a: string; i: number; u: string; t: number };
+    const fresh = d.u === userId && now - d.t <= STATE_TTL_MS && Number.isSafeInteger(d.i) && d.i > 0;
+    return fresh ? { accountId: d.a, installationId: d.i } : null;
+  } catch {
+    return null;
+  }
+}
+
+/** GitHub's sign-in page for the app, returning to `redirectUri` (a registered callback URL) with a `code`. */
+export function userAuthorizeUrl(state: string, redirectUri: string): string {
+  const clientId = process.env.GITHUB_APP_CLIENT_ID;
+  if (!clientId) throw new Error("Set GITHUB_APP_CLIENT_ID");
+  const url = new URL("https://github.com/login/oauth/authorize");
+  url.searchParams.set("client_id", clientId);
+  url.searchParams.set("redirect_uri", redirectUri);
+  url.searchParams.set("state", state);
+  return url.toString();
+}
+
 export function appInstallUrl(state?: string): string | null {
   const slug = process.env.GITHUB_APP_SLUG;
   if (!slug) return null;

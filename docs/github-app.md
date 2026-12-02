@@ -45,6 +45,11 @@ sequenceDiagram
   P-->>C: "GitHub connected: 3 repositories". Group them into businesses.
 ```
 
+GitHub only sends the `code` on a first install. If the app is already installed on that GitHub account (installed
+from GitHub directly, or a second try), it comes back as an update without one; the setup route then sends the person
+through GitHub's sign-in for the app (`/login/oauth/authorize`, back to the same callback URL with a signed state
+carrying the account and installation) and does the same check with that code.
+
 If the webhook hasn't arrived when the customer lands back, the portal waits a few seconds, then keeps the verified
 install in a signed 15-minute cookie and shows **Finish connecting**.
 
