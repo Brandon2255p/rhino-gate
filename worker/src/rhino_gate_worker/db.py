@@ -340,6 +340,24 @@ class Database:
             (within_minutes,),
         )
 
+    # team invites (public.account_invites)
+    def unsent_invites(self, limit: int) -> list[Row]:
+        return self.all(
+            """select i.id, i.email, i.role, i.created_at, i.expires_at, a.name as account_name,
+                      coalesce(nullif(p.full_name, ''), p.email, 'Someone') as inviter
+               from public.account_invites i
+               join public.accounts a on a.id = i.account_id
+               left join public.profiles p on p.id = i.invited_by
+               where i.email_sent_at is null and i.accepted_at is null and i.revoked_at is null
+                 and i.expires_at > now()
+               order by i.created_at limit %s
+               for update of i skip locked""",
+            (limit,),
+        )
+
+    def invite_emailed(self, invite_id: str) -> None:
+        self.conn.execute("update public.account_invites set email_sent_at = now() where id = %s", (invite_id,))
+
     def audit(self, account_id: str | None, action: str, detail: dict) -> None:
         self.conn.execute(
             "insert into public.audit_log (account_id, action, detail) values (%s, %s, %s)",

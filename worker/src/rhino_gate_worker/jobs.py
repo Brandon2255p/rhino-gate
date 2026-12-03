@@ -62,7 +62,7 @@ class Worker:
             except Exception as e:  # noqa: BLE001 - every failure is retried with backoff
                 log.exception("job %s (%s) failed", job["id"], job["kind"])
                 self.db.retry(job["id"], min(60 * job["attempts"] ** 2, 3600), f"{type(e).__name__}: {e}")
-        return len(jobs) + self.fetch_files() + self.send_emails()
+        return len(jobs) + self.fetch_files() + self.queue_invites() + self.send_emails()
 
     def handle(self, job: Row) -> None:
         payload = job["payload"] or {}
@@ -577,3 +577,23 @@ class Worker:
             lines = [f"- `{c['path']}:{c['line']}`: {c['body']}" for c in comments]
             body = f"### Line comments from {review['reviewer']}\n\n" + "\n".join(lines)
             self.gh.comment(iid, repo, ctx["number"], body)
+
+    def queue_invites(self, limit: int = 20) -> int:
+        """Email new team invites (the outbox sends them). Without email set up, the owner shares the link instead."""
+        if self.mailer is None:
+            return 0
+        with self.db.tx():
+            rows = self.db.unsent_invites(limit)
+            for row in rows:
+                link = f"{self.settings.portal_url.rstrip('/')}/invite/{row['id']}"
+                email = alerts.invite(
+                    self.settings.portal_url,
+                    account=row["account_name"],
+                    inviter=row["inviter"],
+                    role=row["role"],
+                    expires=row["expires_at"],
+                    link=link,
+                )
+                self._email(f"invite:{row['id']}:{row['created_at'].isoformat()}", "invite", [row["email"]], email)
+                self.db.invite_emailed(str(row["id"]))
+        return len(rows)

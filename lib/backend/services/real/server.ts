@@ -4,6 +4,7 @@ import { appInstallUrl } from "@/lib/github";
 import { NDA_VERSION } from "@/lib/nda";
 import { UserFacingError, type ServerBackendService } from "@/lib/backend/interfaces/server";
 import type {
+  AccountRole,
   AccountSummary,
   AnalysisResult,
   AuditEntry,
@@ -21,6 +22,7 @@ import type {
   KnowledgeEntry,
   LineComment,
   Me,
+  PendingInvite,
   PullDetail,
   PullSummary,
   RepoFile,
@@ -28,6 +30,7 @@ import type {
   Review,
   ReviewScreen,
   Task,
+  TeamScreen,
 } from "@/lib/models";
 
 // Row shapes as PostgREST returns them. Hand-written until `just gen-types` generates lib/supabase/database.types.ts
@@ -166,6 +169,33 @@ interface CustomerAccountRow {
 }
 
 /** The query's data as the row type the select asked for. Errors the database raises on purpose are for people. */
+interface MemberListRow {
+  account_id: string;
+  role: AccountRole;
+  created_at: string;
+  profiles: { id: string; full_name: string; email: string | null } | null;
+}
+
+interface InviteRow {
+  id: string;
+  account_id: string;
+  email: string;
+  role: AccountRole;
+  created_at: string;
+  expires_at: string;
+  email_sent_at: string | null;
+  profiles: { full_name: string; email: string | null } | null;
+}
+
+interface MyInviteRow {
+  id: string;
+  account_id: string;
+  account_name: string;
+  role: AccountRole;
+  invited_by: string;
+  expires_at: string;
+}
+
 /** v1_admin_review_snapshot's result, as the worker wrote it (worker/src/rhino_gate_worker/snapshot.py). */
 interface SnapshotRow {
   head_sha: string;
@@ -404,9 +434,9 @@ export class SupabaseServerBackend implements ServerBackendService {
   async home(): Promise<HomeScreen> {
     const me = await this.me();
     if (!me) throw new UserFacingError("Sign in first");
-    const accounts = await this.accountSummaries();
+    const [accounts, invites] = await Promise.all([this.accountSummaries(), this.myInvites()]);
     const ids = accounts.map((a) => a.id);
-    if (!ids.length) return { me, accounts, businesses: [], recentPulls: [], unassignedRepos: 0 };
+    if (!ids.length) return { me, accounts, invites, businesses: [], recentPulls: [], unassignedRepos: 0 };
     const db = await this.db();
     const [businesses, pulls, held, unassigned] = await Promise.all([
       db
@@ -436,6 +466,7 @@ export class SupabaseServerBackend implements ServerBackendService {
     return {
       me,
       accounts,
+      invites,
       businesses: cards,
       recentPulls: check<PullRow[]>(pulls).map(toPull),
       unassignedRepos: check<{ id: string }[]>(unassigned).length,
@@ -450,6 +481,95 @@ export class SupabaseServerBackend implements ServerBackendService {
   async acceptNda(accountId: string, signerName: string) {
     const db = await this.db();
     check<unknown>(await db.rpc("v1_accept_nda", { p_account_id: accountId, p_nda_version: NDA_VERSION, p_signer_name: signerName }));
+  }
+
+  async teamScreen(): Promise<TeamScreen> {
+    const me = await this.me();
+    if (!me) throw new UserFacingError("Sign in first");
+    const accounts = await this.accountSummaries();
+    const ids = accounts.map((a) => a.id);
+    if (!ids.length) return { me, teams: [] };
+    const db = await this.db();
+    const [members, invites] = await Promise.all([
+      db.from("account_members").select("account_id, role, created_at, profiles(id, full_name, email)").in("account_id", ids),
+      db
+        .from("account_invites")
+        .select("id, account_id, email, role, created_at, expires_at, email_sent_at, profiles!account_invites_invited_by_fkey(full_name, email)")
+        .in("account_id", ids)
+        .is("accepted_at", null)
+        .is("revoked_at", null)
+        .order("created_at", { ascending: false }),
+    ]);
+    const memberRows = check<MemberListRow[]>(members);
+    const inviteRows = check<InviteRow[]>(invites);
+    const now = Date.now();
+    return {
+      me,
+      teams: accounts.map((account) => ({
+        account,
+        members: memberRows
+          .filter((m) => m.account_id === account.id && m.profiles)
+          .map((m) => ({
+            profileId: m.profiles!.id,
+            name: m.profiles!.full_name || m.profiles!.email || "",
+            email: m.profiles!.email ?? "",
+            role: m.role,
+            joinedAt: m.created_at,
+            isMe: m.profiles!.id === me.id,
+          }))
+          .sort((a, b) => (a.role === b.role ? a.name.localeCompare(b.name) : a.role === "owner" ? -1 : 1)),
+        invites: inviteRows
+          .filter((i) => i.account_id === account.id)
+          .map((i) => ({
+            id: i.id,
+            email: i.email,
+            role: i.role,
+            invitedBy: i.profiles?.full_name || i.profiles?.email || "Someone",
+            createdAt: i.created_at,
+            expiresAt: i.expires_at,
+            expired: new Date(i.expires_at).getTime() <= now,
+            emailSent: i.email_sent_at !== null,
+          })),
+      })),
+    };
+  }
+
+  async inviteMember(accountId: string, email: string, role: AccountRole) {
+    const db = await this.db();
+    return check<string>(await db.rpc("v1_invite_member", { p_account_id: accountId, p_email: email, p_role: role }));
+  }
+
+  async revokeInvite(inviteId: string) {
+    const db = await this.db();
+    check<unknown>(await db.rpc("v1_revoke_invite", { p_invite_id: inviteId }));
+  }
+
+  async setMemberRole(accountId: string, profileId: string, role: AccountRole) {
+    const db = await this.db();
+    check<unknown>(await db.rpc("v1_set_member_role", { p_account_id: accountId, p_profile_id: profileId, p_role: role }));
+  }
+
+  async removeMember(accountId: string, profileId: string) {
+    const db = await this.db();
+    check<unknown>(await db.rpc("v1_remove_member", { p_account_id: accountId, p_profile_id: profileId }));
+  }
+
+  async myInvites(): Promise<PendingInvite[]> {
+    const db = await this.db();
+    const rows = check<MyInviteRow[]>(await db.rpc("v1_my_invites"));
+    return rows.map((r) => ({
+      id: r.id,
+      accountId: r.account_id,
+      accountName: r.account_name,
+      role: r.role,
+      invitedBy: r.invited_by,
+      expiresAt: r.expires_at,
+    }));
+  }
+
+  async acceptInvite(inviteId: string) {
+    const db = await this.db();
+    return check<string>(await db.rpc("v1_accept_invite", { p_invite_id: inviteId }));
   }
 
   async business(id: string): Promise<BusinessScreen | null> {

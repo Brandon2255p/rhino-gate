@@ -1,4 +1,5 @@
 import type {
+  AccountRole,
   BoardScreen,
   BusinessProfile,
   BusinessScreen,
@@ -9,6 +10,7 @@ import type {
   KnowledgeKind,
   LineComment,
   Me,
+  PendingInvite,
   Plan,
   PullDetail,
   RepoFile,
@@ -16,6 +18,7 @@ import type {
   ReviewScreen,
   TaskKind,
   TaskStatus,
+  TeamScreen,
 } from "@/lib/models";
 
 /**
@@ -35,6 +38,18 @@ export interface ServerBackendService {
   home(): Promise<HomeScreen>;
   createAccount(name: string): Promise<string>;
   acceptNda(accountId: string, signerName: string): Promise<void>;
+  /** The team of every account you're in: members, and open invites (owners manage them). */
+  teamScreen(): Promise<TeamScreen>;
+  /** Owners: invite by email (again refreshes the invite and re-sends it). Returns the invite id. */
+  inviteMember(accountId: string, email: string, role: AccountRole): Promise<string>;
+  revokeInvite(inviteId: string): Promise<void>;
+  setMemberRole(accountId: string, profileId: string, role: AccountRole): Promise<void>;
+  /** Owners remove anyone; anyone can remove themselves (leave). */
+  removeMember(accountId: string, profileId: string): Promise<void>;
+  /** Invites for the signed-in person's email address. */
+  myInvites(): Promise<PendingInvite[]>;
+  /** Join the account; only the invited address can. Returns the account id. */
+  acceptInvite(inviteId: string): Promise<string>;
   business(id: string): Promise<BusinessScreen | null>;
   createBusiness(accountId: string, profile: BusinessProfile, finished: boolean): Promise<string>;
   updateBusiness(id: string, profile: Partial<BusinessProfile>, finished?: boolean): Promise<void>;

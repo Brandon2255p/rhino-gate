@@ -1,4 +1,5 @@
 import type {
+  AccountRole,
   AnalysisResult,
   AuditEntry,
   Business,
@@ -24,8 +25,31 @@ export interface StubAccount {
   id: string;
   name: string;
   members: string[];
+  /** members' roles; anyone not listed is an owner */
+  roles?: Record<string, AccountRole>;
   ndaVersions: string[];
 }
+
+export interface StubInvite {
+  id: string;
+  accountId: string;
+  email: string;
+  role: AccountRole;
+  invitedBy: string;
+  createdAt: string;
+  expiresAt: string;
+  emailSent: boolean;
+  acceptedAt?: string;
+  revokedAt?: string;
+}
+
+/** Everyone the stub knows, by profile id. */
+export const STUB_PEOPLE: Record<string, { name: string; email: string; joinedAt: string }> = {
+  "u-brandon": { name: "Brandon Piner", email: "brandon@rhino-gate.com", joinedAt: "2026-11-20T09:00:00.000Z" },
+  "u-thandi": { name: "Thandi Mokoena", email: "thandi@inboxforge.co.za", joinedAt: "2026-11-28T09:00:00.000Z" },
+  "u-lerato": { name: "Lerato Dlamini", email: "lerato@emberandwick.co.za", joinedAt: "2026-11-25T09:00:00.000Z" },
+  "u-zanele": { name: "Zanele Khumalo", email: "zanele@kasicuts.co.za", joinedAt: "2026-11-30T09:00:00.000Z" },
+};
 
 export interface StubPull {
   id: string;
@@ -57,6 +81,7 @@ export interface StubState {
   reviews: (Review & { pullId: string })[];
   tasks: Task[];
   audit: (AuditEntry & { accountId: string })[];
+  invites: StubInvite[];
 }
 
 const profile = {
@@ -78,8 +103,16 @@ const profile = {
 export function seed(ndaVersion: string): StubState {
   return {
     accounts: [
-      { id: "acc-brandon", name: "Brandon's businesses", members: [STUB_USER.id], ndaVersions: [ndaVersion] },
+      {
+        id: "acc-brandon",
+        name: "Brandon's businesses",
+        members: [STUB_USER.id, "u-thandi"],
+        roles: { "u-thandi": "member" },
+        ndaVersions: [ndaVersion],
+      },
       { id: "acc-lerato", name: "Lerato Ventures", members: ["u-lerato"], ndaVersions: [ndaVersion] },
+      // invites Brandon, so the stub shows the invitee's side too
+      { id: "acc-kasi", name: "Kasi Cuts", members: ["u-zanele"], ndaVersions: [ndaVersion] },
     ],
     businesses: [
       {
@@ -381,6 +414,28 @@ export function seed(ndaVersion: string): StubState {
     audit: [
       { accountId: "acc-brandon", id: 1, action: "installation.linked", detail: { github_login: "Brandon2255p" }, createdAt: daysAgo(20) },
       { accountId: "acc-brandon", id: 2, action: "analysis.completed", detail: { number: 318, tier: "t4" }, createdAt: daysAgo(0.3) },
+    ],
+    invites: [
+      {
+        id: "inv-sipho",
+        accountId: "acc-brandon",
+        email: "sipho@together.app",
+        role: "member",
+        invitedBy: STUB_USER.id,
+        createdAt: daysAgo(1),
+        expiresAt: hoursFromNow(6 * 24),
+        emailSent: true,
+      },
+      {
+        id: "inv-kasi",
+        accountId: "acc-kasi",
+        email: STUB_USER.email,
+        role: "member",
+        invitedBy: "u-zanele",
+        createdAt: daysAgo(0.2),
+        expiresAt: hoursFromNow(7 * 24 - 5),
+        emailSent: true,
+      },
     ],
   };
 }

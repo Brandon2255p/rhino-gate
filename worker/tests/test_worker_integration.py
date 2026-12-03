@@ -576,3 +576,24 @@ def test_code_is_deleted_after_closing(setup):
         )
     worker.sla_sweep()
     assert db.one("select count(*) n from private.review_snapshots")["n"] == 0
+
+
+def test_team_invites_are_emailed_once(setup):
+    db, worker, mailer = setup["db"], setup["worker"], setup["mailer"]
+    invite_id = as_user(
+        db, CUSTOMER, "select public.v1_invite_member(%s, 'Dev@Shop.co', 'member') id", (setup["account"],)
+    )["id"]
+    worker.run_once()
+    worker.run_once()
+    (email,) = [m for m in mailer.sent if m["to"] == ["dev@shop.co"]]
+    assert email["subject"].endswith("invited you to Cara Ventures on Rhino Gate")
+    assert f"https://app.rhino-gate.com/invite/{invite_id}" in email["html"]
+    assert "Sign in with this email address to join." in email["text"]
+    # inviting again (after the 10-minute guard) refreshes the invite and emails it again
+    db.conn.execute(
+        "update public.account_invites set created_at = now() - interval '11 minutes' where id = %s", (invite_id,)
+    )
+    as_user(db, CUSTOMER, "select public.v1_invite_member(%s, 'dev@shop.co', 'owner')", (setup["account"],))
+    worker.run_once()
+    worker.run_once()
+    assert len([m for m in mailer.sent if m["to"] == ["dev@shop.co"]]) == 2

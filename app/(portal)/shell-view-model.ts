@@ -14,7 +14,7 @@ export function useShellViewModel(isAdmin: boolean) {
     active: exact ? path === href : path === href || path.startsWith(href + "/"),
   });
   return {
-    customerNav: [item("/app", "Businesses", true), item("/app/connect", "GitHub & repos")],
+    customerNav: [item("/app", "Businesses", true), item("/app/connect", "GitHub & repos"), item("/app/team", "Team")],
     staffNav: isAdmin ? [item("/admin", "Task board", true), item("/admin/customers", "Customers")] : null,
     signingOut,
     signOut: () =>

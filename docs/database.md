@@ -40,6 +40,7 @@ erDiagram
 |---|---|
 | `profiles`, `admins` | People; staff are rows in `admins` (read only through `is_admin()`) |
 | `accounts`, `account_members` | The customer, and who's in it. A person can be in several accounts |
+| `account_invites` | Invitations to an account by email; only that address can accept (signing in proves it), 7 days, emailed by the worker |
 | `nda_acceptances` | Who accepted which NDA version, when. No code is linked before the current version is accepted |
 | `businesses` | Each business: what it's for, how it's built, the data it holds, its plan and review window |
 | `business_knowledge` | The information base reviewers read with every held change |
@@ -84,6 +85,10 @@ to `service_role` alone.
 |---|---|---|
 | `v1_create_account(name)` | signed in | Makes an account with you as owner |
 | `v1_accept_nda(account, version, signer)` | members | Records the NDA acceptance (idempotent) |
+| `v1_invite_member(account, email, role)` | owners | Invites (or re-invites) an address; the worker emails it |
+| `v1_revoke_invite(invite)` | owners | Withdraws an open invite |
+| `v1_my_invites()` · `v1_accept_invite(invite)` | the invited address | Lists and accepts invites for your signed-in email |
+| `v1_set_member_role(account, person, role)` · `v1_remove_member(account, person)` | owners (anyone can leave) | Roles and removal; an account always keeps an owner |
 | `v1_link_installation(account, installation, version)` | members | Ties an installation and its repos to the account (checks above) |
 | `v1_record_github_delivery(id, event, payload)` | service role | Queues a webhook delivery for the worker; repeats are ignored |
 | `v1_admin_decide(pr, decision, body, minutes)` | staff | Records a decision, closes its tasks, queues publishing to GitHub |

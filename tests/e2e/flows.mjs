@@ -74,6 +74,20 @@ await (async () => {
   // board add task
   await p.goto(base + '/admin'); await p.click('button:has-text("Add a task")'); await p.fill('#t-title', 'Send InboxForge monthly report');
   await p.click('form button[type=submit]'); await p.waitForSelector('text=Send InboxForge monthly report'); ok('task added to board', true);
+  // team: see who's in, invite someone, withdraw it; accept an invite to another account
+  await p.goto(base + '/app/team');
+  ok('team lists members', (await p.textContent('body')).includes('Thandi Mokoena'));
+  await p.fill('#invite-acc-brandon', 'Nomsa@Example.com');
+  await p.click('button:has-text("Send invite")');
+  await p.waitForSelector('text=nomsa@example.com'); ok('invite listed in lower case', true);
+  await p.locator('li', { hasText: 'nomsa@example.com' }).getByRole('button', { name: 'Withdraw' }).click();
+  await p.waitForSelector('text=nomsa@example.com', { state: 'detached' }); ok('invite withdrawn', true);
+  await p.goto(base + '/app');
+  await p.waitForSelector('text=Zanele Khumalo invited you to Kasi Cuts'); ok('home shows the invite', true);
+  await p.click('a:has-text("See the invite")');
+  await p.click('button:has-text("Join Kasi Cuts")');
+  await p.waitForURL('**/app'); await p.goto(base + '/app/team');
+  ok('joined the account', (await p.textContent('body')).includes('Kasi Cuts') && (await p.textContent('body')).includes('Zanele Khumalo'));
   await b.close();
   process.exit(failures ? 1 : 0);
 })().catch((e) => {

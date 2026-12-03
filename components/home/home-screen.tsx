@@ -29,6 +29,15 @@ export function HomeScreen({
         Each business has its own repositories, plan and context, so they&apos;re reviewed separately.
       </PageHeader>
 
+      {data.invites.map((i) => (
+        <Notice key={i.id} tone="info" title={`${i.invitedBy} invited you to ${i.accountName}`}>
+          Join as {i.role === "owner" ? "an owner" : "a member"} to see its businesses and reviews.{" "}
+          <Link href={`/invite/${i.id}`} className="font-semibold underline underline-offset-2">
+            See the invite
+          </Link>
+        </Notice>
+      ))}
+
       {accounts.length === 0 ? (
         <Card>
           <CardTitle>Start with an account</CardTitle>
