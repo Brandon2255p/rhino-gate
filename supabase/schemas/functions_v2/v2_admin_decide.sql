@@ -1,4 +1,4 @@
--- Staff only: v1_admin_decide plus comments on lines of the change, which the worker posts as a GitHub pull
+-- Staff working on the customer only: v1_admin_decide plus comments on lines of the change, which the worker posts as a GitHub pull
 -- request review. p_line_comments: [{path, line, body}] where line is a line number in the new version of the file,
 -- on a line the diff shows. Returns the review id.
 create or replace function public.v2_admin_decide(
@@ -19,7 +19,7 @@ declare
   v_comments jsonb := coalesce(p_line_comments, '[]');
   v_bad integer;
 begin
-  perform public.assert_admin();
+  perform public.assert_staff_for_pr(p_pull_request_id);
 
   if jsonb_typeof(v_comments) <> 'array' or jsonb_array_length(v_comments) > 100 then
     raise exception 'Line comments must be a list of at most 100' using errcode = '22023';

@@ -62,7 +62,7 @@ class Worker:
             except Exception as e:  # noqa: BLE001 - every failure is retried with backoff
                 log.exception("job %s (%s) failed", job["id"], job["kind"])
                 self.db.retry(job["id"], min(60 * job["attempts"] ** 2, 3600), f"{type(e).__name__}: {e}")
-        return len(jobs) + self.fetch_files() + self.queue_invites() + self.send_emails()
+        return len(jobs) + self.fetch_files() + self.queue_invites() + self.queue_staff_invites() + self.send_emails()
 
     def handle(self, job: Row) -> None:
         payload = job["payload"] or {}
@@ -148,7 +148,7 @@ class Worker:
                 self._email(
                     f"merged-while-held:{pr['id']}",
                     "staff_merged_while_held",
-                    self.settings.staff_email_list,
+                    self._staff(ctx),
                     alerts.staff_merged_while_held(
                         self.settings.portal_url,
                         self._ref(ctx),
@@ -400,7 +400,7 @@ class Worker:
             self._email(
                 f"due-soon:{row['id']}:{row['sla_due_at'].isoformat()}",
                 "staff_due_soon",
-                self.settings.staff_email_list,
+                self._staff(ctx),
                 alerts.staff_due_soon(
                     self.settings.portal_url,
                     self._ref(ctx),
@@ -439,7 +439,7 @@ class Worker:
             self._email(
                 f"released:{ctx['id']}:{ctx['sla_due_at'].isoformat() if ctx['sla_due_at'] else ''}",
                 "staff_released",
-                self.settings.staff_email_list,
+                self._staff(ctx),
                 alerts.staff_released(self.settings.portal_url, self._ref(ctx), link=self._staff_link(ctx)),
             )
             self.db.audit(ctx["account_id"], "pr.released", {"pull_request_id": ctx["id"], "number": ctx["number"]})
@@ -458,19 +458,26 @@ class Worker:
     def _founder_link(self, ctx: Row) -> str:
         return f"{self.settings.portal_url.rstrip('/')}/app/pulls/{ctx['id']}"
 
+    def _staff(self, ctx: Row, assignee: str | None = None, *, leads: bool = False) -> list[str]:
+        """Who on the staff hears about this pull request (db.staff_emails); RG_STAFF_EMAILS if nobody."""
+        if self.mailer is None:
+            return []
+        to = self.db.staff_emails(ctx["account_id"], assignee_id=assignee, leads=leads)
+        return to or self.settings.staff_email_list
+
     def _email(self, key: str, kind: str, to: list[str], email: alerts.Email) -> None:
         if self.mailer is None:
             return
         self.db.queue_email(key, kind, to, email.subject, email.html, email.text)
 
     def _alert_outcome(self, ctx: Row, analysis: Any, outcome: Any, task_kind: str, task: Row) -> None:
-        portal, pr, staff = self.settings.portal_url, self._ref(ctx), self.settings.staff_email_list
+        portal, pr = self.settings.portal_url, self._ref(ctx)
         if task_kind == "review":
             # one email per hold: the open review task's id stays the same across new commits
             self._email(
                 f"held:{task['id']}",
                 "staff_held",
-                staff,
+                self._staff(ctx, task.get("assignee_id")),
                 alerts.staff_held(
                     portal,
                     pr,
@@ -492,7 +499,7 @@ class Worker:
             self._email(
                 f"staff-{key}",
                 "staff_critical",
-                staff,
+                self._staff(ctx, task.get("assignee_id"), leads=True),
                 alerts.staff_critical(
                     portal,
                     pr,
@@ -577,6 +584,24 @@ class Worker:
             lines = [f"- `{c['path']}:{c['line']}`: {c['body']}" for c in comments]
             body = f"### Line comments from {review['reviewer']}\n\n" + "\n".join(lines)
             self.gh.comment(iid, repo, ctx["number"], body)
+
+    def queue_staff_invites(self, limit: int = 20) -> int:
+        """Email people a lead added to the staff: how to sign in, and what their role lets them see."""
+        if self.mailer is None:
+            return 0
+        with self.db.tx():
+            rows = self.db.unsent_staff_invites(limit)
+            for row in rows:
+                email = alerts.staff_invite(
+                    self.settings.portal_url,
+                    inviter=row["inviter"],
+                    role=row["role"],
+                    expires=None if row["accepted_at"] else row["expires_at"],
+                    link=f"{self.settings.portal_url.rstrip('/')}/admin",
+                )
+                self._email(f"staff-invite:{row['id']}", "staff_invite", [row["email"]], email)
+                self.db.staff_invite_emailed(str(row["id"]))
+        return len(rows)
 
     def queue_invites(self, limit: int = 20) -> int:
         """Email new team invites (the outbox sends them). Without email set up, the owner shares the link instead."""

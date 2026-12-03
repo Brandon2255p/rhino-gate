@@ -28,12 +28,12 @@ alter table public.findings enable row level security;
 
 create policy findings_select on public.findings
   for select to authenticated
-  using (account_id in (select public.my_account_ids()) or (select public.is_admin()));
+  using (account_id in (select public.my_account_ids()) or account_id in (select public.staff_account_ids()));
 
 create policy findings_update_admin on public.findings
   for update to authenticated
-  using ((select public.is_admin()))
-  with check ((select public.is_admin()));
+  using (account_id in (select public.staff_account_ids()))
+  with check (account_id in (select public.staff_account_ids()));
 
 revoke update on public.findings from authenticated;
 grant update (dismissed_at) on public.findings to authenticated;

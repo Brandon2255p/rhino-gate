@@ -3,6 +3,9 @@
 -- A person's place in a customer account
 create type public.account_role as enum ('owner', 'member');
 
+-- Rhino Gate staff: a lead sees every customer and manages staff; a reviewer sees only the customers assigned to them
+create type public.staff_role as enum ('lead', 'reviewer');
+
 -- What a business pays for (docs/plan.md: Scan is advisory only; Guard and Partner can hold a merge)
 create type public.plan_tier as enum ('scan', 'guard', 'partner');
 

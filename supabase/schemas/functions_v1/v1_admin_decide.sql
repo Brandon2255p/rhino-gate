@@ -1,4 +1,4 @@
--- Staff only: record a decision on a pull request at its current commit, close its review tasks, and queue the
+-- Staff working on the customer only: record a decision on a pull request at its current commit, close its review tasks, and queue the
 -- worker to publish it to GitHub (check run + comment). Returns the review id.
 create or replace function public.v1_admin_decide(
   p_pull_request_id uuid,
@@ -15,7 +15,7 @@ declare
   v_pr public.pull_requests;
   v_review_id uuid;
 begin
-  perform public.assert_admin();
+  perform public.assert_staff_for_pr(p_pull_request_id);
 
   select * into v_pr from public.pull_requests p where p.id = p_pull_request_id for update;
   if not found then

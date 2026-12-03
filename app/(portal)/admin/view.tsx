@@ -1,10 +1,10 @@
 "use client";
 
 import { BoardScreen } from "@/components/admin/board-screen";
-import type { BoardScreen as Data } from "@/lib/models";
+import type { BoardFilter, BoardScreen as Data } from "@/lib/models";
 import { useBoardViewModel } from "./view-model";
 
-export function BoardView({ data }: { data: Data }) {
+export function BoardView({ data, who }: { data: Data; who: BoardFilter }) {
   const vm = useBoardViewModel();
-  return <BoardScreen data={data} {...vm} />;
+  return <BoardScreen data={data} who={who} {...vm} />;
 }

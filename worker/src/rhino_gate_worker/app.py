@@ -37,10 +37,9 @@ def run() -> None:
     log = logging.getLogger("rhino_gate.worker")
     if worker.mailer is None:
         log.info("worker started (alert emails off: set RG_RESEND_API_KEY)")
-    elif not worker.settings.staff_email_list:
-        log.info("worker started (founder emails on; set RG_STAFF_EMAILS for staff alerts)")
     else:
-        log.info("worker started (alert emails to %s)", ", ".join(worker.settings.staff_email_list))
+        fallback = ", ".join(worker.settings.staff_email_list) or "nobody"
+        log.info("worker started (staff alerts to each customer's reviewers or leads; else %s)", fallback)
     last_sweep = 0.0
     while True:
         if time.monotonic() - last_sweep > worker.settings.sla_sweep_seconds:
@@ -75,8 +74,8 @@ def check() -> None:
     if not settings.resend_api_key:
         typer.echo("email: off (set RG_RESEND_API_KEY to send alerts)")
     else:
-        staff = ", ".join(settings.staff_email_list) or "nobody: set RG_STAFF_EMAILS"
-        typer.echo(f"email: on, from {settings.email_from}, staff alerts to {staff}")
+        fallback = ", ".join(settings.staff_email_list) or "nobody"
+        typer.echo(f"email: on, from {settings.email_from}; staff alerts to reviewers and leads, else {fallback}")
 
 
 if __name__ == "__main__":

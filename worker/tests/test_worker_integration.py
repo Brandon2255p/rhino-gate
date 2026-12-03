@@ -404,13 +404,13 @@ def sent_to(mailer, address):
 def test_alerts_for_holds_criticals_and_decisions(setup):
     db, gh, worker, mailer = setup["db"], setup["gh"], setup["worker"], setup["mailer"]
 
-    # a hold emails staff once, however many commits follow while it's held
+    # a hold emails staff once, however many commits follow while it's held: the lead, as nobody is assigned
     gh.files[11] = [ChangedFile("lib/auth/session.ts", "modified", 3, 0, patch("export const ttl = 3600"))]
     deliver(db, "pull_request", pr_event("opened", 11, "h11a"))
     run_all(worker)
     deliver(db, "pull_request", pr_event("synchronize", 11, "h11b"))
     run_all(worker)
-    held = [m for m in sent_to(mailer, "brandon@rhino-gate.com") if "Review cara/shop#11" in m["subject"]]
+    held = [m for m in sent_to(mailer, "brandon@x.com") if "Review cara/shop#11" in m["subject"]]
     assert len(held) == 1
     pr = pr_row(db, 11)
     assert f"https://app.rhino-gate.com/admin/reviews/{pr['id']}" in held[0]["html"]
@@ -441,7 +441,7 @@ def test_alerts_for_holds_criticals_and_decisions(setup):
     ]
     deliver(db, "pull_request", pr_event("opened", 12, "c12"))
     run_all(worker)
-    staff = [m for m in sent_to(mailer, "brandon@rhino-gate.com") if "CRITICAL cara/shop#12" in m["subject"]]
+    staff = [m for m in sent_to(mailer, "brandon@x.com") if "CRITICAL cara/shop#12" in m["subject"]]
     founder = [m for m in sent_to(mailer, "cara@x.com") if "critical problem in cara/shop#12" in m["subject"]]
     assert len(staff) == 1 and len(founder) == 1
     assert "stopped this change from merging" in founder[0]["text"]
@@ -597,3 +597,41 @@ def test_team_invites_are_emailed_once(setup):
     worker.run_once()
     worker.run_once()
     assert len([m for m in mailer.sent if m["to"] == ["dev@shop.co"]]) == 2
+
+
+def test_staff_alerts_go_to_the_customers_reviewers(setup):
+    db, gh, worker, mailer = setup["db"], setup["gh"], setup["worker"], setup["mailer"]
+    reviewer = "00000000-0000-0000-0000-0000000000a2"
+    db.conn.execute("insert into auth.users (id, email) values (%s, 'rita@x.com')", (reviewer,))
+    assert as_user(db, STAFF, "select public.v1_lead_add_staff('rita@x.com', 'reviewer') r")["r"] == "added"
+    as_user(db, STAFF, "select public.v1_lead_add_staff('sam@x.com') r")
+    worker.run_once()
+    worker.run_once()
+    (welcome,) = sent_to(mailer, "rita@x.com")
+    assert welcome["subject"] == "Brandon Piner added you to the Rhino Gate staff"
+    assert "find the task board" in welcome["text"] and "https://app.rhino-gate.com/admin" in welcome["html"]
+    (pending,) = sent_to(mailer, "sam@x.com")
+    assert "before " in pending["text"] and "as a reviewer" in pending["text"]
+
+    as_user(db, STAFF, "select public.v1_lead_assign_customer(%s, %s)", (reviewer, setup["account"]))
+    gh.files[31] = [ChangedFile("lib/auth/session.ts", "modified", 3, 0, patch("export const ttl = 1"))]
+    deliver(db, "pull_request", pr_event("opened", 31, "r31"))
+    run_all(worker)
+    task = db.one("select assignee_id from public.tasks where kind = 'review' and status <> 'done'")
+    assert str(task["assignee_id"]) == reviewer  # the customer's reviewer gets the task
+    held = [m for m in mailer.sent if "Review cara/shop#31" in m["subject"]]
+    assert [m["to"] for m in held] == [["rita@x.com"]]  # and the email; the lead isn't bothered
+
+    gh.files[32] = [
+        ChangedFile(
+            "app/api/webhooks/stripe/route.ts",
+            "modified",
+            1,
+            1,
+            patch("const event = JSON.parse(body)", removed=("const event = stripe.webhooks.constructEvent(b, s, k)",)),
+        )
+    ]
+    deliver(db, "pull_request", pr_event("opened", 32, "r32"))
+    run_all(worker)
+    (critical,) = [m for m in mailer.sent if "CRITICAL cara/shop#32" in m["subject"]]
+    assert sorted(critical["to"]) == ["brandon@x.com", "rita@x.com"]  # leads hear about every critical

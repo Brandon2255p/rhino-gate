@@ -19,6 +19,8 @@ import type {
   RepoFile,
   ReviewDecision,
   ReviewScreen,
+  StaffRole,
+  StaffScreen,
   TaskKind,
   TaskStatus,
   TeamScreen,
@@ -35,6 +37,31 @@ const log = (...args: unknown[]) => console.log("[stub]", ...args);
 /** a little latency, so loading states show on the stub too */
 const wait = (ms = 120) => new Promise((r) => setTimeout(r, ms));
 const id = (prefix: string) => `${prefix}-${Math.random().toString(36).slice(2, 8)}`;
+const personName = (profileId: string) => STUB_PEOPLE[profileId]?.name ?? profileId;
+
+/** The database's staff rules, for the stub: who can work on a customer, and who gets its next task. */
+function canWorkOn(profileId: string, accountId: string | null) {
+  const m = state().staff.find((x) => x.profileId === profileId);
+  return !!m && (m.role === "lead" || accountId === null || m.accountIds.includes(accountId));
+}
+function pickReviewer(accountId: string | null): string | null {
+  const s = state();
+  if (!accountId) return null;
+  const open = (pid: string) => s.tasks.filter((t) => t.assigneeId === pid && t.status !== "done").length;
+  const on = s.staff.filter((m) => m.accountIds.includes(accountId)).sort((a, b) => open(a.profileId) - open(b.profileId));
+  return on[0]?.profileId ?? null;
+}
+function reassignOpenTasks(profileId: string) {
+  for (const t of state().tasks) {
+    if (t.assigneeId === profileId && t.status !== "done" && !canWorkOn(profileId, t.accountId)) {
+      t.assigneeId = pickReviewer(t.accountId);
+      t.assigneeName = t.assigneeId ? personName(t.assigneeId) : null;
+    }
+  }
+}
+function lead() {
+  if (STUB_USER.staffRole !== "lead") throw new UserFacingError("Only a Rhino Gate lead can do that");
+}
 
 function summary(p: StubPull): PullSummary {
   const s = state();
@@ -400,6 +427,11 @@ export class StubServerBackend implements ServerBackendService {
         customers: s.accounts.length,
         businesses: s.businesses.length,
       },
+      meId: STUB_USER.id,
+      isLead: STUB_USER.staffRole === "lead",
+      staff: s.staff
+        .filter((m) => STUB_USER.staffRole === "lead" || m.profileId === STUB_USER.id)
+        .map((m) => ({ profileId: m.profileId, name: personName(m.profileId), email: STUB_PEOPLE[m.profileId]?.email ?? "", role: m.role, accountIds: m.accountIds })),
     };
   }
 
@@ -461,10 +493,15 @@ export class StubServerBackend implements ServerBackendService {
     if (t) t.status = status;
   }
 
-  async addTask(title: string, kind: TaskKind, businessId: string | null, dueAt: string | null, notes: string) {
+  async addTask(title: string, kind: TaskKind, businessId: string | null, dueAt: string | null, notes: string, assigneeId: string | null) {
     await wait();
     const s = state();
     const b = s.businesses.find((x) => x.id === businessId);
+    const accountId = b?.accountId ?? null;
+    let who = assigneeId;
+    if (STUB_USER.staffRole !== "lead") who = STUB_USER.id;
+    else if (!who) who = accountId ? pickReviewer(accountId) : STUB_USER.id;
+    if (who && !canWorkOn(who, accountId)) throw new UserFacingError("Assign them to this customer first");
     s.tasks.push({
       id: id("t"),
       kind,
@@ -477,10 +514,24 @@ export class StubServerBackend implements ServerBackendService {
       pullRequestId: null,
       businessId,
       businessName: b?.name ?? null,
-      accountName: s.accounts.find((a) => a.id === b?.accountId)?.name ?? null,
+      accountId,
+      accountName: s.accounts.find((a) => a.id === accountId)?.name ?? null,
       riskTier: null,
+      assigneeId: who,
+      assigneeName: who ? personName(who) : null,
       createdAt: new Date().toISOString(),
     });
+  }
+
+  async assignTask(taskId: string, profileId: string | null) {
+    await wait();
+    const t = state().tasks.find((x) => x.id === taskId);
+    if (!t) throw new UserFacingError("No such task");
+    if (STUB_USER.staffRole !== "lead" && profileId !== STUB_USER.id) throw new UserFacingError("Only a lead can hand tasks to other people");
+    if (profileId && !canWorkOn(profileId, t.accountId)) throw new UserFacingError("Assign them to this customer first");
+    t.assigneeId = profileId;
+    t.assigneeName = profileId ? personName(profileId) : null;
+    log("assign task", taskId, profileId);
   }
 
   async customers(): Promise<CustomerRow[]> {
@@ -490,6 +541,7 @@ export class StubServerBackend implements ServerBackendService {
       accountId: a.id,
       accountName: a.name,
       ndaAccepted: a.ndaVersions.includes(NDA_VERSION),
+      reviewers: s.staff.filter((m) => m.accountIds.includes(a.id)).map((m) => personName(m.profileId)).sort(),
       businesses: s.businesses
         .filter((b) => b.accountId === a.id)
         .map((b) => ({ id: b.id, name: b.name, plan: b.plan, intent: b.intent, repoCount: s.repos.filter((r) => r.businessId === b.id).length })),
@@ -498,6 +550,7 @@ export class StubServerBackend implements ServerBackendService {
 
   async setPlan(businessId: string, plan: Plan) {
     await wait();
+    lead();
     const b = state().businesses.find((x) => x.id === businessId);
     if (b) b.plan = plan;
   }
@@ -506,5 +559,122 @@ export class StubServerBackend implements ServerBackendService {
     await wait();
     const f = state().findings.find((x) => x.id === findingId);
     if (f) f.dismissed = true;
+  }
+
+  // leads: managing staff
+  async staffScreen(): Promise<StaffScreen> {
+    await wait();
+    lead();
+    const s = state();
+    const now = Date.now();
+    const mine = (pid: string) => s.tasks.filter((t) => t.assigneeId === pid);
+    return {
+      staff: [...s.staff]
+        .sort((a, b) => a.role.localeCompare(b.role) || personName(a.profileId).localeCompare(personName(b.profileId)))
+        .map((m) => ({
+          profileId: m.profileId,
+          name: personName(m.profileId),
+          email: STUB_PEOPLE[m.profileId]?.email ?? "",
+          role: m.role,
+          addedAt: m.addedAt,
+          customers: s.accounts.filter((a) => m.accountIds.includes(a.id)).map((a) => ({ id: a.id, name: a.name })),
+          todo: mine(m.profileId).filter((t) => t.status === "todo").length,
+          inProgress: mine(m.profileId).filter((t) => t.status === "in_progress").length,
+          overdue: mine(m.profileId).filter((t) => t.status !== "done" && t.dueAt && Date.parse(t.dueAt) < now).length,
+          doneWeek: mine(m.profileId).filter((t) => t.status === "done").length,
+          isMe: m.profileId === STUB_USER.id,
+        })),
+      invites: s.staffInvites.filter((i) => Date.parse(i.expiresAt) > now),
+      unassignedTasks: s.tasks.filter((t) => !t.assigneeId && t.status !== "done").length,
+      customers: s.accounts.map((a) => ({ id: a.id, name: a.name })).sort((a, b) => a.name.localeCompare(b.name)),
+    };
+  }
+
+  async addStaff(email: string, role: StaffRole) {
+    await wait();
+    lead();
+    const s = state();
+    const address = email.trim().toLowerCase();
+    if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(address)) throw new UserFacingError("That doesn't look like an email address");
+    const known = Object.entries(STUB_PEOPLE).find(([, p]) => p.email === address)?.[0];
+    if (known && s.staff.some((m) => m.profileId === known)) throw new UserFacingError(`${address} is already on the staff`);
+    s.staffInvites = s.staffInvites.filter((i) => i.email !== address);
+    log("add staff", address, role);
+    if (known) {
+      s.staff.push({ profileId: known, role, addedAt: new Date().toISOString(), accountIds: [] });
+      return "added" as const;
+    }
+    const now = new Date();
+    s.staffInvites.unshift({
+      id: id("sinv"),
+      email: address,
+      role,
+      createdAt: now.toISOString(),
+      expiresAt: new Date(now.getTime() + 14 * 864e5).toISOString(),
+      emailSent: false,
+    });
+    return "invited" as const;
+  }
+
+  async revokeStaffInvite(inviteId: string) {
+    await wait();
+    lead();
+    const s = state();
+    s.staffInvites = s.staffInvites.filter((i) => i.id !== inviteId);
+  }
+
+  async setStaffRole(profileId: string, role: StaffRole) {
+    await wait();
+    lead();
+    const s = state();
+    const m = s.staff.find((x) => x.profileId === profileId);
+    if (!m) throw new UserFacingError("That person isn't on the staff");
+    if (role === "reviewer" && !s.staff.some((x) => x.role === "lead" && x.profileId !== profileId)) {
+      throw new UserFacingError("Rhino Gate needs at least one lead");
+    }
+    m.role = role;
+    if (profileId === STUB_USER.id) STUB_USER.staffRole = role;
+    reassignOpenTasks(profileId);
+  }
+
+  async removeStaff(profileId: string) {
+    await wait();
+    lead();
+    const s = state();
+    const m = s.staff.find((x) => x.profileId === profileId);
+    if (!m) throw new UserFacingError("That person isn't on the staff");
+    if (m.role === "lead" && !s.staff.some((x) => x.role === "lead" && x.profileId !== profileId)) {
+      throw new UserFacingError("Rhino Gate needs at least one lead: make someone else a lead first");
+    }
+    s.staff = s.staff.filter((x) => x.profileId !== profileId);
+    reassignOpenTasks(profileId);
+    log("remove staff", profileId);
+  }
+
+  async assignCustomer(profileId: string, accountId: string) {
+    await wait();
+    lead();
+    const s = state();
+    const m = s.staff.find((x) => x.profileId === profileId);
+    if (!m) throw new UserFacingError("That person isn't on the staff");
+    if (m.accountIds.includes(accountId)) return;
+    m.accountIds.push(accountId);
+    for (const t of s.tasks) {
+      if (t.accountId === accountId && !t.assigneeId && t.status !== "done") {
+        t.assigneeId = profileId;
+        t.assigneeName = personName(profileId);
+      }
+    }
+    this.stubAudit(accountId, "reviewer.assigned", { profile_id: profileId, name: personName(profileId) });
+  }
+
+  async unassignCustomer(profileId: string, accountId: string) {
+    await wait();
+    lead();
+    const m = state().staff.find((x) => x.profileId === profileId);
+    if (!m?.accountIds.includes(accountId)) throw new UserFacingError("That person isn't assigned to this customer");
+    m.accountIds = m.accountIds.filter((a) => a !== accountId);
+    reassignOpenTasks(profileId);
+    this.stubAudit(accountId, "reviewer.unassigned", { profile_id: profileId });
   }
 }

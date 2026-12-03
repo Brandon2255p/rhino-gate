@@ -5,5 +5,6 @@ import { CustomersView } from "./view";
 export const metadata: Metadata = { title: "Customers" };
 
 export default async function CustomersPage() {
-  return <CustomersView rows={await serverBackend.customers()} />;
+  const [me, rows] = await Promise.all([serverBackend.me(), serverBackend.customers()]);
+  return <CustomersView rows={rows} isLead={me?.staffRole === "lead"} />;
 }

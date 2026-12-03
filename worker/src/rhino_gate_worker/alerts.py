@@ -265,8 +265,35 @@ def invite(portal: str, *, account: str, inviter: str, role: str, expires, link:
     )
 
 
+def staff_invite(portal: str, *, inviter: str, role: str, expires, link: str) -> Email:
+    """expires: None when they already sign in to Rhino Gate (staff now), else the last day to sign in."""
+    what = (
+        "As a lead you see every customer, the whole task board, and manage the staff."
+        if role == "lead"
+        else "As a reviewer you see the customers assigned to you: their pull requests, code and review tasks."
+    )
+    how = (
+        "Sign in with this email address to find the task board."
+        if expires is None
+        else f"Sign in with this email address before {when(expires)} to join."
+    )
+    lines = [
+        f"{inviter} added you to the Rhino Gate staff as a {'lead' if role == 'lead' else 'reviewer'}.",
+        what,
+        how,
+        "Customers trust us with their code: keep what you see to the review.",
+    ]
+    heading = "You're on the Rhino Gate staff"
+    return Email(
+        subject=f"{inviter} added you to the Rhino Gate staff",
+        html=_layout(portal, heading, [escape(x) for x in lines], ("Open the task board", link)),
+        text=_text(heading, lines, link),
+    )
+
+
 __all__ = [
     "invite",
+    "staff_invite",
     "Email",
     "FindingLine",
     "PullRef",

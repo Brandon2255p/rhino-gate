@@ -30,11 +30,11 @@ grant execute on function public.my_account_ids() to authenticated;
 
 create policy account_members_select on public.account_members
   for select to authenticated
-  using (account_id in (select public.my_account_ids()) or (select public.is_admin()));
+  using (account_id in (select public.my_account_ids()) or account_id in (select public.staff_account_ids()));
 
 create policy accounts_select on public.accounts
   for select to authenticated
-  using (id in (select public.my_account_ids()) or (select public.is_admin()));
+  using (id in (select public.my_account_ids()) or id in (select public.staff_account_ids()));
 
 create policy accounts_update_owner on public.accounts
   for update to authenticated

@@ -38,7 +38,9 @@ erDiagram
 
 | Table | Holds |
 |---|---|
-| `profiles`, `admins` | People; staff are rows in `admins` (read only through `is_admin()`) |
+| `profiles`, `admins` | People; staff are rows in `admins` with a role: `lead` (every customer, manages staff) or `reviewer` (assigned customers only). Read only through the helpers |
+| `staff_assignments` | Which customers each staff member works on. In the customer's audit log (`reviewer.assigned`) |
+| `staff_invites` | A lead's invitation to the staff; used on the person's first sign-in (`handle_new_user`) or at once if they already sign in |
 | `accounts`, `account_members` | The customer, and who's in it. A person can be in several accounts |
 | `account_invites` | Invitations to an account by email; only that address can accept (signing in proves it), 7 days, emailed by the worker |
 | `nda_acceptances` | Who accepted which NDA version, when. No code is linked before the current version is accepted |
@@ -57,8 +59,14 @@ erDiagram
 so one customer can have a Guard business and a Scan business.
 
 **Row-level security on every table.** Customer rule: `account_id in (select public.my_account_ids())`. Staff rule:
-`(select public.is_admin())`. Both helpers are `security definer` so policies don't recurse, and wrapped in
-`(select …)` so they run once per query.
+`account_id in (select public.staff_account_ids())`: every account for a lead, the assigned ones for a reviewer, none
+for customers. The helpers are `security definer` so policies don't recurse, and wrapped in `(select …)` so they run
+once per query. Staff functions check the same thing: `assert_admin()` (any staff), `assert_lead()`, and
+`assert_staff_for(account)` / `assert_staff_for_pr(pr)` (staff working on that customer).
+
+**Tasks have an assignee.** A new task goes to the customer's reviewer with the fewest open tasks
+(`triggers/assign_task.sql`), or stays unassigned for a lead to hand out. Reviewers see their customers' tasks and
+anything assigned to them; leads see every board. Staff alert emails follow the same routing (worker `staff_emails`).
 
 **Integrity across accounts in the database itself.** Knowledge and repositories reference
 `(business_id, account_id) → businesses (id, account_id)`, so a repository can't be put into another account's business,
@@ -92,8 +100,15 @@ to `service_role` alone.
 | `v1_link_installation(account, installation, version)` | members | Ties an installation and its repos to the account (checks above) |
 | `v1_record_github_delivery(id, event, payload)` | service role | Queues a webhook delivery for the worker; repeats are ignored |
 | `v1_admin_decide(pr, decision, body, minutes)` | staff | Records a decision, closes its tasks, queues publishing to GitHub |
-| `v1_admin_set_task_status`, `v1_admin_add_task` | staff | The task board |
-| `v1_admin_set_plan(business, plan)` | staff | Sets a business's plan (billing is outside the portal for now) |
+| `v1_admin_set_task_status`, `v1_admin_add_task` | staff | The task board (on their customers' tasks) |
+| `v2_admin_add_task(..., assignee)` | staff | v1 plus who does it: leads pick anyone on the customer, reviewers add their own |
+| `v1_admin_assign_task(task, profile)` | staff | Leads hand a task to anyone on the customer (or unassign); reviewers take one |
+| `v1_admin_staff()` | staff | The staff list for the board (leads: everyone; reviewers: themselves) |
+| `v1_admin_set_plan(business, plan)` | lead | Sets a business's plan (billing is outside the portal for now) |
+| `v1_lead_staff()` | lead | Staff overview: roles, customers, workload, open invites |
+| `v1_lead_add_staff(email, role)`, `v1_lead_revoke_staff_invite` | lead | Add someone to the staff (`added` or `invited`) |
+| `v1_lead_set_staff_role`, `v1_lead_remove_staff` | lead | There is always at least one lead; open tasks are handed on |
+| `v1_lead_assign_customer`, `v1_lead_unassign_customer` | lead | Who works on which customer; audited in the customer's log |
 | `v2_admin_decide(pr, decision, body, minutes, line_comments)` | staff | v1 plus comments on lines of the diff, posted on GitHub as a review |
 | `v1_admin_review_snapshot(pr)` | staff | The code captured at the analysed commit (diff, risky files in full, file list); audited |
 | `v1_admin_request_file(pr, path)` | staff | Any file at that commit for context: queued for the worker, call again until ready; audited |

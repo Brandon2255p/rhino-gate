@@ -88,6 +88,21 @@ await (async () => {
   await p.click('button:has-text("Join Kasi Cuts")');
   await p.waitForURL('**/app'); await p.goto(base + '/app/team');
   ok('joined the account', (await p.textContent('body')).includes('Kasi Cuts') && (await p.textContent('body')).includes('Zanele Khumalo'));
+  // staff: add a reviewer, assign a customer, open their board, hand out an unassigned task
+  await p.goto(base + '/admin/staff');
+  ok('staff page lists the reviewer', (await p.textContent('body')).includes('Nomsa Ndlovu'));
+  await p.fill('#staff-email', 'Thandi@InboxForge.co.za'); await p.click('button:has-text("Add to staff")');
+  await p.waitForSelector('text=is on the staff now'); ok('an existing sign-in is added at once', true);
+  await p.getByLabel('Assign a customer to Thandi Mokoena').selectOption({ label: 'Kasi Cuts' });
+  await p.getByLabel('Take Thandi Mokoena off Kasi Cuts').waitFor(); ok('customer assigned', true);
+  await p.locator('section', { hasText: 'Nomsa Ndlovu' }).getByRole('link', { name: 'View board' }).click();
+  await p.waitForSelector("h1:has-text(\"Nomsa Ndlovu's board\")"); ok("a lead opens a reviewer's board", true);
+  await p.goto(base + '/admin?who=unassigned');
+  await p.waitForSelector('text=Onboarding call with Lerato');
+  await p.locator('article', { hasText: 'Onboarding call with Lerato' }).getByLabel('Who').selectOption({ label: 'Nomsa Ndlovu' });
+  await p.waitForSelector('text=Onboarding call with Lerato', { state: 'detached' }); ok('unassigned task handed out', true);
+  await p.goto(base + '/admin/customers');
+  ok('customers show their reviewers', (await p.textContent('body')).includes('Reviewers: Nomsa Ndlovu'));
   await b.close();
   process.exit(failures ? 1 : 0);
 })().catch((e) => {

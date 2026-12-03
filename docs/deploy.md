@@ -10,9 +10,10 @@ Three parts: a Supabase project (database + sign-in), the portal on Vercel, and 
    (`.github/workflows/migrate.yml`).
 3. Auth → Providers → Email: on, with **email OTP** (the portal signs in with a 6-digit code). Set the site URL to
    `https://rhino-gate.com`. Use a real SMTP sender (e.g. Resend) before inviting customers.
-4. After you sign in to the portal once, make yourself staff (SQL editor):
+4. After you sign in to the portal once, make yourself the first lead (SQL editor). Everyone after that you add in
+   the portal: **Staff** → Add someone to the staff.
    ```sql
-   insert into public.admins (profile_id) select id from auth.users where email = 'brandon@…';
+   insert into public.admins (profile_id, role) select id, 'lead' from auth.users where email = 'brandon@…';
    ```
 
 ## 2. GitHub App
@@ -41,7 +42,7 @@ the repo root. Environment:
 - `RG_GITHUB_APP_ID`, `RG_GITHUB_PRIVATE_KEY` (paste the PEM; `\n` for newlines is fine)
 - `RG_ANTHROPIC_API_KEY` (optional), `RG_PORTAL_URL=https://app.rhino-gate.com`
 - Alert emails (optional): `RG_RESEND_API_KEY`, `RG_EMAIL_FROM=Rhino Gate <alerts@rhino-gate.com>`,
-  `RG_STAFF_EMAILS=brandon@rhino-gate.com` (see below)
+  `RG_STAFF_EMAILS=brandon@rhino-gate.com` (only used when no staff member has an address for an alert; see below)
 
 One container is enough to start; run more and they share the queue safely (`for update skip locked`). Check it with
 `docker exec <container> rhino-gate-worker check`.
@@ -58,10 +59,11 @@ tests and coverage (next step in `docs/plan.md`) needs a sandbox per job with no
 
 | Email | To | When |
 |---|---|---|
-| Held for your review (once per hold, with the deadline) | `RG_STAFF_EMAILS` | a pull request is held |
-| Critical | staff and everyone in the customer's account | T4: blocked, or critical on Scan / an unassigned repo |
-| Due within the hour | staff | a hold is an hour from its review window |
-| Released after the window / merged while held | staff | the SLA sweep releases a hold, or it's merged anyway |
+| Held for your review (once per hold, with the deadline) | the task's assignee and the customer's reviewers; leads if none | a pull request is held |
+| Critical | those staff, every lead, and everyone in the customer's account | T4: blocked, or critical on Scan / an unassigned repo |
+| Due within the hour | the customer's reviewers (leads if none) | a hold is an hour from its review window |
+| Released after the window / merged while held | the customer's reviewers (leads if none) | the SLA sweep releases a hold, or it's merged anyway |
+| You're on the Rhino Gate staff | the person a lead added | a lead adds someone on the Staff page |
 | Your change was approved / sent back | everyone in the customer's account | a staff decision is published |
 
 Emails are written to `private.email_outbox` in the same step as the event and sent by the worker's loop: a failure

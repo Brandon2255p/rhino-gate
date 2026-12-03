@@ -20,20 +20,20 @@ alter table public.business_knowledge enable row level security;
 
 create policy business_knowledge_select on public.business_knowledge
   for select to authenticated
-  using (account_id in (select public.my_account_ids()) or (select public.is_admin()));
+  using (account_id in (select public.my_account_ids()) or account_id in (select public.staff_account_ids()));
 
 create policy business_knowledge_insert on public.business_knowledge
   for insert to authenticated
-  with check (account_id in (select public.my_account_ids()) or (select public.is_admin()));
+  with check (account_id in (select public.my_account_ids()) or account_id in (select public.staff_account_ids()));
 
 create policy business_knowledge_update on public.business_knowledge
   for update to authenticated
-  using (account_id in (select public.my_account_ids()) or (select public.is_admin()))
-  with check (account_id in (select public.my_account_ids()) or (select public.is_admin()));
+  using (account_id in (select public.my_account_ids()) or account_id in (select public.staff_account_ids()))
+  with check (account_id in (select public.my_account_ids()) or account_id in (select public.staff_account_ids()));
 
 create policy business_knowledge_delete on public.business_knowledge
   for delete to authenticated
-  using (account_id in (select public.my_account_ids()) or (select public.is_admin()));
+  using (account_id in (select public.my_account_ids()) or account_id in (select public.staff_account_ids()));
 
 revoke insert, update on public.business_knowledge from authenticated;
 grant insert (business_id, account_id, kind, title, body) on public.business_knowledge to authenticated;

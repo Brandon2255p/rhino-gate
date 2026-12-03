@@ -1,4 +1,4 @@
--- Staff only: the code a reviewer reads (see private/03_code_snapshots.sql). Every read is in the customer's audit
+-- Staff working on the customer only: the code a reviewer reads (see private/03_code_snapshots.sql). Every read is in the customer's audit
 -- log, so they can see who looked at their code and when.
 
 -- The latest snapshot of a pull request: {head_sha, captured_at, files, tree, tree_truncated}, or null when the
@@ -13,7 +13,7 @@ declare
   v_snap private.review_snapshots;
   v_account uuid;
 begin
-  perform public.assert_admin();
+  perform public.assert_staff_for_pr(p_pull_request_id);
 
   select * into v_snap from private.review_snapshots s
   where s.pull_request_id = p_pull_request_id
@@ -51,7 +51,7 @@ declare
   v_file private.file_snapshots;
   v_account uuid;
 begin
-  perform public.assert_admin();
+  perform public.assert_staff_for_pr(p_pull_request_id);
 
   if p_path is null or length(p_path) = 0 or length(p_path) > 1000 or p_path like '/%' or p_path ~ '(^|/)\.\.(/|$)' then
     raise exception 'Not a file path in the repository' using errcode = '22023';

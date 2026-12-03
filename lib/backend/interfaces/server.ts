@@ -16,6 +16,8 @@ import type {
   RepoFile,
   ReviewDecision,
   ReviewScreen,
+  StaffRole,
+  StaffScreen,
   TaskKind,
   TaskStatus,
   TeamScreen,
@@ -71,10 +73,24 @@ export interface ServerBackendService {
   /** Staff: any file at the snapshot's commit. "pending" until the worker has fetched it: call again. */
   openFile(pullId: string, path: string): Promise<RepoFile>;
   setTaskStatus(taskId: string, status: TaskStatus): Promise<void>;
-  addTask(title: string, kind: TaskKind, businessId: string | null, dueAt: string | null, notes: string): Promise<void>;
+  /** assigneeId null: whoever the database picks (the customer's reviewer, or you). Only leads pick someone else. */
+  addTask(title: string, kind: TaskKind, businessId: string | null, dueAt: string | null, notes: string, assigneeId: string | null): Promise<void>;
+  /** Leads hand a task to anyone working on the customer (null: unassigned); reviewers can only take one. */
+  assignTask(taskId: string, profileId: string | null): Promise<void>;
   customers(): Promise<CustomerRow[]>;
+  /** Leads only. */
   setPlan(businessId: string, plan: Plan): Promise<void>;
   dismissFinding(findingId: string): Promise<void>;
+
+  // leads: managing staff
+  staffScreen(): Promise<StaffScreen>;
+  /** "added": they already sign in, staff now; "invited": staff from their first sign-in with this address. */
+  addStaff(email: string, role: StaffRole): Promise<"added" | "invited">;
+  revokeStaffInvite(inviteId: string): Promise<void>;
+  setStaffRole(profileId: string, role: StaffRole): Promise<void>;
+  removeStaff(profileId: string): Promise<void>;
+  assignCustomer(profileId: string, accountId: string): Promise<void>;
+  unassignCustomer(profileId: string, accountId: string): Promise<void>;
 }
 
 /** Errors the screens show as they are (bad input, not allowed). Anything else is logged and shown generically. */
