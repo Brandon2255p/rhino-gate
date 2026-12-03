@@ -7,9 +7,11 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 from . import alerts
+from . import snapshot as snap
 from .analysis import engine, repo_config
 from .analysis.model import ChangedFile, Tier
 from .analysis.rules import path_reasons
@@ -19,6 +21,7 @@ from .db import Database, Row
 from .decide import TaskSpec, decide
 from .github import GitHub404, GitHubApp, GitHubError
 from .mailer import Mailer
+from .redact import mask_text
 from .report import check_output, decision_comment, headline, summary_comment, visible
 
 log = logging.getLogger("rhino_gate.worker")
@@ -59,7 +62,7 @@ class Worker:
             except Exception as e:  # noqa: BLE001 - every failure is retried with backoff
                 log.exception("job %s (%s) failed", job["id"], job["kind"])
                 self.db.retry(job["id"], min(60 * job["attempts"] ** 2, 3600), f"{type(e).__name__}: {e}")
-        return len(jobs) + self.send_emails()
+        return len(jobs) + self.fetch_files() + self.send_emails()
 
     def handle(self, job: Row) -> None:
         payload = job["payload"] or {}
@@ -264,9 +267,13 @@ class Worker:
             ai_key=self.settings.anthropic_api_key or None,
             ai_model=self.settings.ai_model,
         )
+        contents: dict[str, tuple[str, str | None]] = {}
         try:
             with self.checkout_fn(repo, sha, self.gh.token(iid), self.settings.workdir) as path:
                 analysis = self.analyser(files, checkout=path, **kwargs)
+                # read the risky files for the reviewer while the checkout exists
+                for p in snap.full_text_paths(files, analysis.reasons):
+                    contents[p] = snap.read_text(Path(path), p)
         except CheckoutError as e:
             log.warning("checkout of %s@%s failed, analysing the diff only: %s", repo, sha, e)
             analysis = self.analyser(files, checkout=None, **kwargs)
@@ -285,6 +292,7 @@ class Worker:
         )
 
         self.db.save_analysis(ctx, analysis)
+        self._save_snapshot(ctx, files, analysis, contents)
         fields: dict[str, Any] = {"risk_tier": analysis.tier.db, "status": outcome.status}
         if outcome.status == "held":
             fields |= {"held_at": ctx["held_at"] or self.now(), "sla_due_at": outcome.sla_due_at}
@@ -366,6 +374,8 @@ class Worker:
             )
         self.gh.comment(iid, repo, ctx["number"], decision_comment(decision, review["body"] or "", review["reviewer"]))
         self.db.mark_published(review_id)
+        if review.get("line_comments"):
+            self._post_line_comments(ctx, review)
         self._email(
             f"decision:{review_id}",
             "founder_decision",
@@ -434,6 +444,8 @@ class Worker:
             )
             self.db.audit(ctx["account_id"], "pr.released", {"pull_request_id": ctx["id"], "number": ctx["number"]})
             released += 1
+        if purged := self.db.purge_code():
+            log.info("deleted %s code snapshot(s) of pull requests closed over 30 days ago", purged)
         return released
 
     # alert emails: queued in the database with the event, sent by the loop (send_emails)
@@ -516,3 +528,52 @@ class Worker:
                 log.warning("email %s (%s) failed: %s", row["id"], row["kind"], e)
                 self.db.email_failed(row["id"], f"{type(e).__name__}: {e}", min(60 * 2 ** row["attempts"], 3600))
         return len(rows)
+
+    # the code reviewers read (snapshot.py; private.review_snapshots and private.file_snapshots)
+    def _save_snapshot(self, ctx: Row, files: list[ChangedFile], analysis: Any, contents: dict) -> None:
+        """Best effort: a review goes ahead without it, and the reviewer sees that the code wasn't captured."""
+        iid, repo, sha = ctx["installation_id"], ctx["repo"], ctx["head_sha"]
+        try:
+            for p in snap.full_text_paths(files, analysis.reasons):
+                if contents.get(p, ("missing", None))[0] == "missing":  # no checkout: ask GitHub
+                    text = self.gh.file_text(iid, repo, p, sha)
+                    contents[p] = snap.classify(text.encode()) if text is not None else ("missing", None)
+            tree, truncated = self.gh.tree(iid, repo, sha)
+            entries = snap.build_files(files, analysis.reasons, analysis.findings, contents)
+            self.db.save_snapshot(str(ctx["id"]), sha, entries, tree, truncated)
+        except Exception:  # noqa: BLE001
+            log.exception("couldn't save the code snapshot of %s#%s", repo, ctx["number"])
+
+    def fetch_files(self, limit: int = 5) -> int:
+        """Fetch files reviewers opened for context, at the snapshot's commit, with secrets masked."""
+        rows = self.db.claim_file_requests(limit)
+        for row in rows:
+            pr_id, sha, path = str(row["pull_request_id"]), row["head_sha"], row["path"]
+            ctx = self.db.pr_context(pr_id)
+            try:
+                if ctx is None:
+                    self.db.file_fetched(pr_id, sha, path, "failed", None)
+                    continue
+                text = self.gh.file_text(ctx["installation_id"], ctx["repo"], path, sha)
+                status, content = snap.classify(text.encode()) if text is not None else ("missing", None)
+                if content is not None:
+                    content = mask_text(content, self.db.secret_lines(pr_id, path))
+                self.db.file_fetched(pr_id, sha, path, status, content)
+            except Exception as e:  # noqa: BLE001 - retried until attempts run out
+                log.warning("fetching %s for pull request %s failed: %s", path, pr_id, e)
+                if row["attempts"] >= 3:
+                    self.db.file_fetched(pr_id, sha, path, "failed", None)
+        return len(rows)
+
+    def _post_line_comments(self, ctx: Row, review: Row) -> None:
+        """Line comments as a GitHub review; if GitHub refuses them (the commit moved on), as one ordinary comment."""
+        iid, repo, comments = ctx["installation_id"], ctx["repo"], review["line_comments"]
+        try:
+            self.gh.review_comments(
+                iid, repo, ctx["number"], review["head_sha"], f"Line comments from {review['reviewer']}", comments
+            )
+        except GitHubError as e:
+            log.warning("line comments on %s#%s refused (%s), posting them as a comment", repo, ctx["number"], e)
+            lines = [f"- `{c['path']}:{c['line']}`: {c['body']}" for c in comments]
+            body = f"### Line comments from {review['reviewer']}\n\n" + "\n".join(lines)
+            self.gh.comment(iid, repo, ctx["number"], body)

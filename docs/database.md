@@ -68,6 +68,14 @@ a repository's only customer-writable column is `business_id`).
 accepted, and an installation that is unlinked and under 24 hours old. The setup route additionally proves the person
 can see the installation on GitHub (OAuth during install) before calling it.
 
+**Staff read customers' code through Rhino Gate, not GitHub.** Customers' repositories are private and staff
+aren't added to them. When the worker analyses a pull request it saves what a review needs in
+`private.review_snapshots` (each changed file's diff, the full text of medium-risk-and-up files, the repository's
+file list); any other file a reviewer opens is fetched by the worker into `private.file_snapshots`. Secrets it
+recognises are masked first (`worker/.../redact.py`), staff read them only through the `v1_admin_*` code
+functions (each read goes in the customer's audit log), and they're deleted 30 days after the pull request closes.
+The web app still never holds the GitHub App key.
+
 **The worker's queue is private.** `private.jobs` is claimed with `for update skip locked` (same as inboxforge's mail
 queue), so several workers can run. The web app reaches it only through `v1_record_github_delivery`, which is granted
 to `service_role` alone.
@@ -81,3 +89,6 @@ to `service_role` alone.
 | `v1_admin_decide(pr, decision, body, minutes)` | staff | Records a decision, closes its tasks, queues publishing to GitHub |
 | `v1_admin_set_task_status`, `v1_admin_add_task` | staff | The task board |
 | `v1_admin_set_plan(business, plan)` | staff | Sets a business's plan (billing is outside the portal for now) |
+| `v2_admin_decide(pr, decision, body, minutes, line_comments)` | staff | v1 plus comments on lines of the diff, posted on GitHub as a review |
+| `v1_admin_review_snapshot(pr)` | staff | The code captured at the analysed commit (diff, risky files in full, file list); audited |
+| `v1_admin_request_file(pr, path)` | staff | Any file at that commit for context: queued for the worker, call again until ready; audited |

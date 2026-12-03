@@ -259,6 +259,39 @@ class Database:
             (pr_id,),
         )
 
+    # code reviewers read (private.review_snapshots, private.file_snapshots)
+    def save_snapshot(self, pr_id: str, head_sha: str, files: list[dict], tree: list[str], truncated: bool) -> None:
+        self.conn.execute(
+            """insert into private.review_snapshots (pull_request_id, head_sha, files, tree, tree_truncated)
+               values (%s, %s, %s, %s, %s)
+               on conflict (pull_request_id, head_sha) do update
+               set files = excluded.files, tree = excluded.tree, tree_truncated = excluded.tree_truncated,
+                   created_at = now()""",
+            (pr_id, head_sha, json.dumps(files), tree, truncated),
+        )
+
+    def claim_file_requests(self, limit: int) -> list[Row]:
+        return self.all("select * from private.claim_file_requests(%s)", (limit,))
+
+    def file_fetched(self, pr_id: str, head_sha: str, path: str, status: str, content: str | None) -> None:
+        self.conn.execute(
+            """update private.file_snapshots set status = %s, content = %s, fetched_at = now(), locked_until = null
+               where pull_request_id = %s and head_sha = %s and path = %s""",
+            (status, content, pr_id, head_sha, path),
+        )
+
+    def secret_lines(self, pr_id: str, path: str) -> set[int]:
+        rows = self.all(
+            """select distinct line from public.findings
+               where pull_request_id = %s and path = %s and tool = 'gitleaks' and line is not null""",
+            (pr_id, path),
+        )
+        return {int(r["line"]) for r in rows}
+
+    def purge_code(self) -> int:
+        row = self.one("select private.purge_code_snapshots() as n")
+        return int(row["n"]) if row else 0
+
     # alert emails (private.email_outbox)
     def queue_email(self, key: str, kind: str, to: list[str], subject: str, html: str, text: str) -> bool:
         """Queue an email once per key. False when it was already queued (or there's nobody to send it to)."""

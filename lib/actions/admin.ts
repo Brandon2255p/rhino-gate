@@ -1,7 +1,7 @@
 "use server";
 
 import { serverBackend, UserFacingError } from "@/lib/backend/server";
-import type { Plan, ReviewDecision, TaskKind, TaskStatus } from "@/lib/models";
+import type { LineComment, Plan, ReviewDecision, TaskKind, TaskStatus } from "@/lib/models";
 import { attempt } from "./result";
 
 // Staff actions. The database checks is_admin() on every one; these checks only give a clearer message.
@@ -10,11 +10,28 @@ async function staff() {
   if (!me?.isAdmin) throw new UserFacingError("Only Rhino Gate staff can do that");
 }
 
-export async function decide(pullId: string, decision: ReviewDecision, body: string, minutes: number | null) {
+export async function decide(
+  pullId: string,
+  decision: ReviewDecision,
+  body: string,
+  minutes: number | null,
+  lineComments: LineComment[] = [],
+) {
   return attempt(async () => {
     await staff();
-    if (decision === "request_changes" && !body.trim()) throw new UserFacingError("Say what needs to change");
-    await serverBackend.decide(pullId, decision, body.trim(), minutes);
+    const comments = lineComments.map((c) => ({ ...c, body: c.body.trim() })).filter((c) => c.body);
+    if (decision === "request_changes" && !body.trim() && comments.length === 0) {
+      throw new UserFacingError("Say what needs to change");
+    }
+    await serverBackend.decide(pullId, decision, body.trim(), minutes, comments);
+  });
+}
+
+/** Any file in the repository at the analysed commit, for context. Pending until the worker has fetched it. */
+export async function openFile(pullId: string, path: string) {
+  return attempt(async () => {
+    await staff();
+    return serverBackend.openFile(pullId, path);
   });
 }
 

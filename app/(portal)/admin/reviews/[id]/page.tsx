@@ -7,7 +7,7 @@ export const metadata: Metadata = { title: "Review" };
 
 export default async function ReviewPage({ params }: { params: Promise<{ id: string }> }) {
   const { id } = await params;
-  const data = await serverBackend.reviewScreen(id);
+  const [data, code] = await Promise.all([serverBackend.reviewScreen(id), serverBackend.codeSnapshot(id)]);
   if (!data) notFound();
-  return <ReviewView data={data} />;
+  return <ReviewView data={data} code={code} />;
 }

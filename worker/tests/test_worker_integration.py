@@ -22,6 +22,7 @@ import pytest
 from rhino_gate_worker.analysis.model import ChangedFile
 from rhino_gate_worker.config import Settings
 from rhino_gate_worker.db import Database
+from rhino_gate_worker.github import GitHubError
 from rhino_gate_worker.jobs import Worker
 
 pytestmark = pytest.mark.integration
@@ -68,6 +69,9 @@ class FakeGitHub:
         self.comments: dict[int, dict] = {}
         self.permissions: dict[str, str] = {}
         self.compare: list[str] = []
+        self.contents: dict[str, str] = {}  # repository files by path, at any commit
+        self.reviews: list[dict] = []
+        self.refuse_reviews = False
         self._next = 1000
 
     def _id(self) -> int:
@@ -81,7 +85,16 @@ class FakeGitHub:
         return self.files[number]
 
     def file_text(self, installation_id, repo, path, ref):
-        return None
+        return self.contents.get(path)
+
+    def tree(self, installation_id, repo, sha):
+        return sorted(self.contents), False
+
+    def review_comments(self, installation_id, repo, number, commit_id, body, comments):
+        if self.refuse_reviews:
+            raise GitHubError(422, "pull_request_review_thread.line must be part of the diff")
+        self.reviews.append({"number": number, "commit_id": commit_id, "body": body, "comments": comments})
+        return self._id()
 
     def compare_files(self, installation_id, repo, base, head):
         return self.compare
@@ -468,3 +481,98 @@ def test_no_emails_without_resend(db):
     assert worker.send_emails() == 0
     worker.sla_sweep()
     assert db.one("select count(*) n from private.email_outbox")["n"] == 0
+
+
+SECRET = "sk_live_" + "51HqLyjWDarjtT1zdp7dcXYZ"
+
+
+def test_code_view_snapshot_files_and_line_comments(setup):
+    db, gh, worker = setup["db"], setup["gh"], setup["worker"]
+    gh.contents = {
+        "lib/auth/session.ts": f"export const ttl = 3600\nconst key = '{SECRET}'\n",
+        "lib/db.ts": "export const db = connect()\n",
+        "README.md": "# Shop\n",
+    }
+    gh.files[21] = [
+        ChangedFile(
+            "lib/auth/session.ts", "modified", 2, 0, patch("export const ttl = 3600", f"const key = '{SECRET}'")
+        ),
+        ChangedFile("README.md", "modified", 1, 0, patch("# Shop")),
+    ]
+    deliver(db, "pull_request", pr_event("opened", 21, "v21"))
+    run_all(worker)
+    pr = pr_row(db, 21)
+    assert pr["status"] == "held"
+
+    # staff read the snapshot through the staff-only function; the read is in the customer's audit log
+    snapshot = as_user(db, STAFF, "select public.v1_admin_review_snapshot(%s) s", (pr["id"],))["s"]
+    assert snapshot["head_sha"] == "v21" and snapshot["tree"] == ["README.md", "lib/auth/session.ts", "lib/db.ts"]
+    session, readme = snapshot["files"]
+    assert session["path"] == "lib/auth/session.ts" and session["risk"] == "t3" and readme["risk"] == "t0"
+    assert SECRET not in json.dumps(snapshot) and "[secret hidden by Rhino Gate]" in session["patch"]
+    assert session["content_status"] == "ready" and session["content"].startswith("export const ttl")
+    assert readme["content"] is None  # only risky files are kept in full
+    assert db.one("select count(*) n from public.audit_log where action = 'code.viewed'")["n"] == 1
+    with pytest.raises(psycopg.errors.InsufficientPrivilege):
+        as_user(db, CUSTOMER, "select public.v1_admin_review_snapshot(%s)", (pr["id"],))
+
+    # any other file, for context: queued, fetched by the worker, masked
+    first = as_user(db, STAFF, "select public.v1_admin_request_file(%s, 'lib/db.ts') f", (pr["id"],))["f"]
+    assert first == {"path": "lib/db.ts", "status": "pending", "content": None}
+    run_all(worker)
+    ready = as_user(db, STAFF, "select public.v1_admin_request_file(%s, 'lib/db.ts') f", (pr["id"],))["f"]
+    assert ready["status"] == "ready" and ready["content"] == "export const db = connect()\n"
+    assert db.one("select count(*) n from public.audit_log where action = 'code.file_viewed'")["n"] == 1
+    with pytest.raises(psycopg.errors.NoDataFound):
+        as_user(db, STAFF, "select public.v1_admin_request_file(%s, 'nope.ts')", (pr["id"],))
+    with pytest.raises(psycopg.errors.InvalidParameterValue):
+        as_user(db, STAFF, "select public.v1_admin_request_file(%s, '../etc/passwd')", (pr["id"],))
+
+    # a decision with line comments becomes a GitHub review on the analysed commit
+    comments = [{"path": "lib/auth/session.ts", "line": 1, "body": "One hour is fine."}]
+    as_user(
+        db,
+        STAFF,
+        "select public.v2_admin_decide(%s, 'approve', 'Looks good.', 12, %s)",
+        (pr["id"], json.dumps(comments)),
+    )
+    run_all(worker)
+    (review,) = gh.reviews
+    assert review["commit_id"] == "v21" and review["comments"] == comments
+    assert pr_row(db, 21)["status"] == "approved"
+
+
+def test_refused_line_comments_fall_back_to_a_comment(setup):
+    db, gh, worker = setup["db"], setup["gh"], setup["worker"]
+    gh.files[22] = [ChangedFile(".github/workflows/ci.yml", "modified", 1, 0, patch("on: push"))]
+    deliver(db, "pull_request", pr_event("opened", 22, "w22"))
+    run_all(worker)
+    pr = pr_row(db, 22)
+    gh.refuse_reviews = True
+    comments = json.dumps([{"path": ".github/workflows/ci.yml", "line": 1, "body": "Pin this action."}])
+    as_user(
+        db,
+        STAFF,
+        "select public.v2_admin_decide(%s, 'request_changes', 'See the line note.', 5, %s)",
+        (pr["id"], comments),
+    )
+    run_all(worker)
+    assert any("`.github/workflows/ci.yml:1`: Pin this action." in c["body"] for c in gh.comments.values())
+    with pytest.raises(psycopg.errors.InvalidParameterValue):
+        as_user(db, STAFF, "select public.v2_admin_decide(%s, 'approve', '', null, %s)", (pr["id"], '[{"path": "x"}]'))
+
+
+def test_code_is_deleted_after_closing(setup):
+    db, gh, worker = setup["db"], setup["gh"], setup["worker"]
+    gh.files[23] = [ChangedFile("lib/auth/x.ts", "modified", 1, 0, patch("x"))]
+    deliver(db, "pull_request", pr_event("opened", 23, "p23"))
+    run_all(worker)
+    assert db.one("select count(*) n from private.review_snapshots")["n"] == 1
+    with db.tx():  # skip the updated_at trigger to make the pull request look closed a month ago
+        db.conn.execute("set local session_replication_role = replica")
+        db.conn.execute(
+            "update public.pull_requests set state = 'closed', updated_at = now() - interval '31 days' "
+            "where number = 23"
+        )
+    worker.sla_sweep()
+    assert db.one("select count(*) n from private.review_snapshots")["n"] == 0

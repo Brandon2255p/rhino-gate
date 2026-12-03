@@ -227,6 +227,46 @@ export interface ReviewScreen extends PullDetail {
   tasks: Task[];
 }
 
+/** How far a reviewer's file fetch got (private.file_snapshots). */
+export type FileStatus = "pending" | "ready" | "missing" | "binary" | "too_large" | "failed";
+
+/** One changed file as the reviewer sees it: its diff, and its full text when it is risky. Secrets are masked. */
+export interface CodeFile {
+  path: string;
+  previousPath: string | null;
+  status: string;
+  additions: number;
+  deletions: number;
+  patch: string;
+  risk: RiskTier;
+  reasons: string[];
+  content: string | null;
+  contentStatus: FileStatus | null;
+}
+
+/** What the worker saved of a pull request at the analysed commit, for staff only. */
+export interface CodeSnapshot {
+  headSha: string;
+  capturedAt: string;
+  files: CodeFile[];
+  tree: string[];
+  treeTruncated: boolean;
+}
+
+/** Any file in the repository at the snapshot's commit, opened for context. */
+export interface RepoFile {
+  path: string;
+  status: FileStatus;
+  content: string | null;
+}
+
+/** A reviewer's comment on a line of the new version of a file; posted on GitHub as a review. */
+export interface LineComment {
+  path: string;
+  line: number;
+  body: string;
+}
+
 export interface CustomerRow {
   accountId: string;
   accountName: string;

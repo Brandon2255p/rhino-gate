@@ -9,6 +9,7 @@ from __future__ import annotations
 import base64
 import time
 from dataclasses import dataclass
+from urllib.parse import quote
 
 import httpx
 import jwt
@@ -140,7 +141,7 @@ class GitHubApp:
             text = self.call(
                 installation_id,
                 "GET",
-                f"/repos/{repo}/contents/{path}",
+                f"/repos/{repo}/contents/{quote(path)}",  # a path can't add query parameters
                 params={"ref": ref},
                 accept="application/vnd.github.raw+json",
             )
@@ -149,6 +150,12 @@ class GitHubApp:
                 return None
             raise
         return text if isinstance(text, str) else None
+
+    def tree(self, installation_id: int, repo: str, sha: str, limit: int = 20000) -> tuple[list[str], bool]:
+        """Every file path at a commit, and whether the list is cut short (GitHub truncates very large trees)."""
+        data = _dict(self.call(installation_id, "GET", f"/repos/{repo}/git/trees/{sha}", params={"recursive": "1"}))
+        paths = [str(e["path"]) for e in data.get("tree", []) if isinstance(e, dict) and e.get("type") == "blob"]
+        return sorted(paths)[:limit], bool(data.get("truncated")) or len(paths) > limit
 
     def permission(self, installation_id: int, repo: str, username: str) -> str:
         data = _dict(self.call(installation_id, "GET", f"/repos/{repo}/collaborators/{username}/permission"))
@@ -206,6 +213,28 @@ class GitHubApp:
 
     def comment(self, installation_id: int, repo: str, number: int, body: str) -> int:
         return self.upsert_comment(installation_id, repo, number, body, None)
+
+    def review_comments(
+        self, installation_id: int, repo: str, number: int, commit_id: str, body: str, comments: list[dict]
+    ) -> int:
+        """A pull request review (event COMMENT) with comments on lines of the new version of the files."""
+        data = _dict(
+            self.call(
+                installation_id,
+                "POST",
+                f"/repos/{repo}/pulls/{number}/reviews",
+                json={
+                    "commit_id": commit_id,
+                    "body": body,
+                    "event": "COMMENT",
+                    "comments": [
+                        {"path": c["path"], "line": int(c["line"]), "side": "RIGHT", "body": c["body"]}
+                        for c in comments
+                    ],
+                },
+            )
+        )
+        return int(data.get("id", 0))
 
 
 def auth_header(token: str) -> str:

@@ -12,14 +12,18 @@ import type {
   BusinessCard,
   BusinessProfile,
   BusinessScreen,
+  CodeFile,
+  CodeSnapshot,
   ConnectScreen,
   CustomerRow,
   Finding,
   HomeScreen,
   KnowledgeEntry,
+  LineComment,
   Me,
   PullDetail,
   PullSummary,
+  RepoFile,
   Repository,
   Review,
   ReviewScreen,
@@ -162,6 +166,26 @@ interface CustomerAccountRow {
 }
 
 /** The query's data as the row type the select asked for. Errors the database raises on purpose are for people. */
+/** v1_admin_review_snapshot's result, as the worker wrote it (worker/src/rhino_gate_worker/snapshot.py). */
+interface SnapshotRow {
+  head_sha: string;
+  captured_at: string;
+  tree: string[];
+  tree_truncated: boolean;
+  files: {
+    path: string;
+    previous_path?: string | null;
+    status: string;
+    additions?: number;
+    deletions?: number;
+    patch?: string;
+    risk: CodeFile["risk"];
+    reasons?: string[];
+    content?: string | null;
+    content_status?: CodeFile["contentStatus"];
+  }[];
+}
+
 function check<T>(res: { data: unknown; error: DbError | null }): T {
   if (res.error) {
     if (res.error.code === "42501" || res.error.code === "22023" || res.error.code === "P0002") {
@@ -596,9 +620,46 @@ export class SupabaseServerBackend implements ServerBackendService {
     return { ...detail, business: business ? toBusiness(business) : null, knowledge: knowledge.map(toKnowledge), tasks: tasks.map(toTask) };
   }
 
-  async decide(pullId: string, decision: Review["decision"], body: string, minutes: number | null) {
+  async decide(pullId: string, decision: Review["decision"], body: string, minutes: number | null, lineComments: LineComment[]) {
     const db = await this.db();
-    check<unknown>(await db.rpc("v1_admin_decide", { p_pull_request_id: pullId, p_decision: decision, p_body: body, p_minutes_spent: minutes }));
+    check<unknown>(
+      await db.rpc("v2_admin_decide", {
+        p_pull_request_id: pullId,
+        p_decision: decision,
+        p_body: body,
+        p_minutes_spent: minutes,
+        p_line_comments: lineComments,
+      }),
+    );
+  }
+
+  async codeSnapshot(pullId: string): Promise<CodeSnapshot | null> {
+    const db = await this.db();
+    const row = check<SnapshotRow | null>(await db.rpc("v1_admin_review_snapshot", { p_pull_request_id: pullId }));
+    if (!row) return null;
+    return {
+      headSha: row.head_sha,
+      capturedAt: row.captured_at,
+      tree: row.tree,
+      treeTruncated: row.tree_truncated,
+      files: row.files.map((f) => ({
+        path: f.path,
+        previousPath: f.previous_path ?? null,
+        status: f.status,
+        additions: f.additions ?? 0,
+        deletions: f.deletions ?? 0,
+        patch: f.patch ?? "",
+        risk: f.risk,
+        reasons: f.reasons ?? [],
+        content: f.content ?? null,
+        contentStatus: f.content_status ?? null,
+      })),
+    };
+  }
+
+  async openFile(pullId: string, path: string): Promise<RepoFile> {
+    const db = await this.db();
+    return check<RepoFile>(await db.rpc("v1_admin_request_file", { p_pull_request_id: pullId, p_path: path }));
   }
 
   async setTaskStatus(taskId: string, status: Task["status"]) {

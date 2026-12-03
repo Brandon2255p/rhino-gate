@@ -17,6 +17,8 @@ src/rhino_gate_worker/
 ├── decide.py           plan × tier → status, check run, task (pure)
 ├── report.py           the PR summary comment and check output (pure)
 ├── alerts.py           the alert emails to staff and founders (pure)
+├── snapshot.py         the code reviewers read: diffs, risky files, the file list (pure)
+├── redact.py           masking secrets before code is saved (pure)
 ├── mailer.py           sending them through Resend
 ├── github.py           app JWT, installation tokens, REST calls
 ├── checkout.py         throwaway shallow checkout of one commit

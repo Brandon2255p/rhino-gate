@@ -3,10 +3,12 @@ import { Badge, Button, Card, CardTitle, DefinitionList, Field, Input, Notice, P
 import { StatusBadge, TierBadge } from "@/components/ui/risk";
 import { FindingList, ReviewHistory, WhyThisTier } from "@/components/pulls/findings";
 import { PLANS, dateTime, relative } from "@/lib/format";
-import type { ReviewDecision, ReviewScreen as Data } from "@/lib/models";
+import type { CodeSnapshot, ReviewDecision, ReviewScreen as Data } from "@/lib/models";
+import { CodeView } from "./code-view";
 
 export function ReviewScreen({
   data,
+  code,
   decision,
   body,
   minutes,
@@ -22,6 +24,7 @@ export function ReviewScreen({
   onDismiss,
 }: {
   data: Data;
+  code: { snapshot: CodeSnapshot | null } & Omit<Parameters<typeof CodeView>[0], "code" | "findings">;
   decision: ReviewDecision;
   body: string;
   minutes: string;
@@ -53,12 +56,14 @@ export function ReviewScreen({
         by {pull.authorLogin} · commit <span className="font-mono">{pull.headSha.slice(0, 7)}</span>
         {pull.slaDueAt && pull.status === "held" && <> · review due {relative(pull.slaDueAt)} ({dateTime(pull.slaDueAt)})</>} ·{" "}
         <a href={pull.htmlUrl} target="_blank" rel="noreferrer" className="font-semibold text-ink underline underline-offset-2">
-          Open the diff on GitHub
+          Open on GitHub
         </a>
       </PageHeader>
 
       {pull.isDraft && <Notice tone="info">This pull request is still a draft.</Notice>}
       {!open && <Notice tone="info">This pull request is {pull.state}. A decision now is recorded as notes for the founder.</Notice>}
+
+      <CodeView code={code.snapshot} findings={data.findings} {...code} />
 
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]">
         <div className="flex flex-col gap-6">
@@ -112,7 +117,10 @@ export function ReviewScreen({
                 <Input id="minutes" type="number" min={0} max={600} value={minutes} onChange={(e) => onMinutes(e.target.value)} className="max-w-28" />
               </Field>
               <Button type="submit" className="self-start" disabled={pending} variant={decision === "request_changes" ? "danger" : "primary"}>
-                {pending ? "Saving…" : decision === "request_changes" ? "Request changes" : "Approve and post"}
+                {pending
+                  ? "Saving…"
+                  : (decision === "request_changes" ? "Request changes" : "Approve and post") +
+                    (code.comments.length ? ` with ${code.comments.length} line comment${code.comments.length > 1 ? "s" : ""}` : "")}
               </Button>
             </form>
           </Card>
