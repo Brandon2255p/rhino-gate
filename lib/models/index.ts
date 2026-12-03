@@ -29,10 +29,12 @@ export interface Me {
   isAdmin: boolean;
 }
 
+export type AccountRole = "owner" | "member";
+
 export interface AccountSummary {
   id: string;
   name: string;
-  role: "owner" | "member";
+  role: AccountRole;
   ndaAccepted: boolean;
   businessCount: number;
 }
@@ -193,9 +195,54 @@ export interface Task {
 export interface HomeScreen {
   me: Me;
   accounts: AccountSummary[];
+  /** Invitations to other accounts waiting for the signed-in person */
+  invites: PendingInvite[];
   businesses: BusinessCard[];
   recentPulls: PullSummary[];
   unassignedRepos: number;
+}
+
+/** Someone in a customer account. */
+export interface TeamMember {
+  profileId: string;
+  name: string;
+  email: string;
+  role: AccountRole;
+  joinedAt: string;
+  isMe: boolean;
+}
+
+/** An invitation to an account that hasn't been accepted or withdrawn. */
+export interface TeamInvite {
+  id: string;
+  email: string;
+  role: AccountRole;
+  invitedBy: string;
+  createdAt: string;
+  expiresAt: string;
+  expired: boolean;
+  emailSent: boolean;
+}
+
+export interface AccountTeam {
+  account: AccountSummary;
+  members: TeamMember[];
+  invites: TeamInvite[];
+}
+
+export interface TeamScreen {
+  me: Me;
+  teams: AccountTeam[];
+}
+
+/** An invitation waiting for the signed-in person (matched by their email address). */
+export interface PendingInvite {
+  id: string;
+  accountId: string;
+  accountName: string;
+  role: AccountRole;
+  invitedBy: string;
+  expiresAt: string;
 }
 
 export interface BusinessScreen {

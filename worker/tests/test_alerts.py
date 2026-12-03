@@ -69,3 +69,17 @@ def test_resend_errors_raise():
     client = httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(422, json={"message": "bad from"})))
     with pytest.raises(MailError, match="422"):
         ResendMailer("k", "x", client).send(to=["a@b.co"], subject="s", html="h", text="t", idempotency_key="k")
+
+
+def test_invite_explains_the_role_and_escapes_names():
+    email = alerts.invite(
+        PORTAL,
+        account="Shop & Co",
+        inviter="Cara <c>",
+        role="member",
+        expires=datetime(2026, 12, 10, 8, tzinfo=UTC),
+        link="l",
+    )
+    assert email.subject == "Cara <c> invited you to Shop & Co on Rhino Gate"
+    assert "Cara &lt;c&gt;" in email.html and "Shop &amp; Co" in email.html
+    assert "can add context" in email.text and "Thu 10 Dec, 10:00 SAST" in email.text

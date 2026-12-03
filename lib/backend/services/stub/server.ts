@@ -1,6 +1,7 @@
 import { NDA_VERSION } from "@/lib/nda";
 import { UserFacingError, type ServerBackendService } from "@/lib/backend/interfaces/server";
 import type {
+  AccountRole,
   BoardScreen,
   BusinessProfile,
   BusinessScreen,
@@ -11,6 +12,7 @@ import type {
   KnowledgeKind,
   LineComment,
   Me,
+  PendingInvite,
   Plan,
   PullDetail,
   PullSummary,
@@ -19,9 +21,10 @@ import type {
   ReviewScreen,
   TaskKind,
   TaskStatus,
+  TeamScreen,
 } from "@/lib/models";
 import { STUB_CODE, STUB_REPO_FILES } from "./code";
-import { seed, STUB_USER, type StubPull, type StubState } from "./seed";
+import { seed, STUB_PEOPLE, STUB_USER, type StubAccount, type StubPull, type StubState } from "./seed";
 
 // In-memory data for the life of the dev server (USE_STUB_DATABASE=true). Any 6-digit code signs in; 000000 fails,
 // so error states can be checked. The stub user is both a customer and staff, so every screen is reachable.
@@ -57,10 +60,161 @@ export class StubServerBackend implements ServerBackendService {
       .map((a) => ({
         id: a.id,
         name: a.name,
-        role: "owner" as const,
+        role: a.roles?.[STUB_USER.id] ?? ("owner" as const),
         ndaAccepted: a.ndaVersions.includes(NDA_VERSION),
         businessCount: state().businesses.filter((b) => b.accountId === a.id).length,
       }));
+  }
+
+  private pendingFor(email: string): PendingInvite[] {
+    const s = state();
+    return s.invites
+      .filter((i) => i.email === email.toLowerCase() && !i.acceptedAt && !i.revokedAt && new Date(i.expiresAt) > new Date())
+      .filter((i) => !s.accounts.find((a) => a.id === i.accountId)?.members.includes(STUB_USER.id))
+      .map((i) => ({
+        id: i.id,
+        accountId: i.accountId,
+        accountName: s.accounts.find((a) => a.id === i.accountId)?.name ?? "",
+        role: i.role,
+        invitedBy: STUB_PEOPLE[i.invitedBy]?.name ?? "Someone",
+        expiresAt: i.expiresAt,
+      }));
+  }
+
+  private ownedAccount(accountId: string): StubAccount {
+    const account = state().accounts.find((a) => a.id === accountId && a.members.includes(STUB_USER.id));
+    if (!account || (account.roles?.[STUB_USER.id] ?? "owner") !== "owner") {
+      throw new UserFacingError("Only an owner of this account can do that");
+    }
+    return account;
+  }
+
+  private stubAudit(accountId: string, action: string, detail: Record<string, unknown>) {
+    const s = state();
+    s.audit.unshift({ accountId, id: s.audit.length + 1, action, detail, createdAt: new Date().toISOString() });
+  }
+
+  async teamScreen(): Promise<TeamScreen> {
+    await wait();
+    const s = state();
+    return {
+      me: STUB_USER,
+      teams: this.myAccounts().map((account) => {
+        const a = s.accounts.find((x) => x.id === account.id)!;
+        return {
+          account,
+          members: a.members
+            .map((id) => ({
+              profileId: id,
+              name: STUB_PEOPLE[id]?.name ?? id,
+              email: STUB_PEOPLE[id]?.email ?? "",
+              role: a.roles?.[id] ?? ("owner" as const),
+              joinedAt: STUB_PEOPLE[id]?.joinedAt ?? new Date().toISOString(),
+              isMe: id === STUB_USER.id,
+            }))
+            .sort((x, y) => (x.role === y.role ? x.name.localeCompare(y.name) : x.role === "owner" ? -1 : 1)),
+          invites: s.invites
+            .filter((i) => i.accountId === a.id && !i.acceptedAt && !i.revokedAt)
+            .map((i) => ({
+              id: i.id,
+              email: i.email,
+              role: i.role,
+              invitedBy: STUB_PEOPLE[i.invitedBy]?.name ?? "Someone",
+              createdAt: i.createdAt,
+              expiresAt: i.expiresAt,
+              expired: new Date(i.expiresAt) <= new Date(),
+              emailSent: i.emailSent,
+            })),
+        };
+      }),
+    };
+  }
+
+  async inviteMember(accountId: string, email: string, role: AccountRole) {
+    await wait();
+    const account = this.ownedAccount(accountId);
+    const address = email.trim().toLowerCase();
+    if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(address)) throw new UserFacingError("That doesn't look like an email address");
+    if (account.members.some((m) => STUB_PEOPLE[m]?.email === address)) throw new UserFacingError(`${address} is already in this account`);
+    const s = state();
+    const now = new Date();
+    const open = s.invites.find((i) => i.accountId === accountId && i.email === address && !i.acceptedAt && !i.revokedAt);
+    if (open && now.getTime() - new Date(open.createdAt).getTime() < 10 * 60_000) {
+      throw new UserFacingError(`You just invited ${address} — give the email a few minutes to arrive`);
+    }
+    const fields = {
+      role,
+      invitedBy: STUB_USER.id,
+      createdAt: now.toISOString(),
+      expiresAt: new Date(now.getTime() + 7 * 864e5).toISOString(),
+      emailSent: false,
+    };
+    const invite = open ? Object.assign(open, fields) : { id: `inv-${s.invites.length + 1}`, accountId, email: address, ...fields };
+    if (!open) s.invites.push(invite);
+    this.stubAudit(accountId, "member.invited", { email: address, role });
+    log("invite", accountId, address, role);
+    return invite.id;
+  }
+
+  async revokeInvite(inviteId: string) {
+    await wait();
+    const invite = state().invites.find((i) => i.id === inviteId);
+    if (!invite) throw new UserFacingError("That invite doesn't exist");
+    this.ownedAccount(invite.accountId);
+    invite.revokedAt = new Date().toISOString();
+    this.stubAudit(invite.accountId, "member.invite_withdrawn", { email: invite.email });
+    log("revoke invite", inviteId);
+  }
+
+  async setMemberRole(accountId: string, profileId: string, role: AccountRole) {
+    await wait();
+    const account = this.ownedAccount(accountId);
+    const roles = { ...(account.roles ?? {}) };
+    const owners = account.members.filter((m) => (m === profileId ? role : (roles[m] ?? "owner")) === "owner");
+    if (owners.length === 0) throw new UserFacingError("An account needs at least one owner");
+    roles[profileId] = role;
+    account.roles = roles;
+    this.stubAudit(accountId, "member.role_changed", { profile_id: profileId, role });
+    log("role", accountId, profileId, role);
+  }
+
+  async removeMember(accountId: string, profileId: string) {
+    await wait();
+    const account = state().accounts.find((a) => a.id === accountId && a.members.includes(STUB_USER.id));
+    if (!account) throw new UserFacingError("That account doesn't exist");
+    if (profileId !== STUB_USER.id) this.ownedAccount(accountId);
+    const isOwner = (m: string) => (account.roles?.[m] ?? "owner") === "owner";
+    if (isOwner(profileId) && account.members.filter(isOwner).length === 1) {
+      throw new UserFacingError("An account needs at least one owner: make someone else an owner first");
+    }
+    account.members = account.members.filter((m) => m !== profileId);
+    this.stubAudit(accountId, profileId === STUB_USER.id ? "member.left" : "member.removed", { profile_id: profileId });
+    log("remove member", accountId, profileId);
+  }
+
+  async myInvites(): Promise<PendingInvite[]> {
+    await wait();
+    return this.pendingFor(STUB_USER.email);
+  }
+
+  async acceptInvite(inviteId: string) {
+    await wait();
+    const s = state();
+    const invite = s.invites.find((i) => i.id === inviteId);
+    if (!invite || invite.email !== STUB_USER.email) {
+      throw new UserFacingError("This invite is for a different email address. Sign in with the address it was sent to.");
+    }
+    if (invite.revokedAt) throw new UserFacingError("This invite was withdrawn");
+    if (new Date(invite.expiresAt) <= new Date()) throw new UserFacingError("This invite has expired. Ask for a new one.");
+    const account = s.accounts.find((a) => a.id === invite.accountId)!;
+    if (!account.members.includes(STUB_USER.id)) {
+      account.members.push(STUB_USER.id);
+      account.roles = { ...(account.roles ?? {}), [STUB_USER.id]: invite.role };
+    }
+    invite.acceptedAt ??= new Date().toISOString();
+    this.stubAudit(account.id, "member.joined", { email: invite.email, role: invite.role });
+    log("accept invite", inviteId);
+    return account.id;
   }
 
   async me(): Promise<Me> {
@@ -93,6 +247,7 @@ export class StubServerBackend implements ServerBackendService {
     return {
       me: STUB_USER,
       accounts,
+      invites: this.pendingFor(STUB_USER.email),
       businesses: s.businesses
         .filter((b) => ids.has(b.accountId))
         .map((b) => ({

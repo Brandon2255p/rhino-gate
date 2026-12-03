@@ -3,7 +3,7 @@
 import { cookies } from "next/headers";
 import { serverBackend, UserFacingError } from "@/lib/backend/server";
 import { PENDING_COOKIE, readPending } from "@/lib/github";
-import type { BusinessProfile, KnowledgeKind } from "@/lib/models";
+import type { AccountRole, BusinessProfile, KnowledgeKind } from "@/lib/models";
 import { attempt } from "./result";
 
 export async function updateName(name: string) {
@@ -79,4 +79,32 @@ export async function finishPendingInstall() {
     jar.delete(PENDING_COOKIE);
     return repos;
   });
+}
+
+// teams
+
+const EMAIL = /^[^@\s]+@[^@\s]+\.[^@\s]+$/;
+
+export async function inviteMember(accountId: string, email: string, role: AccountRole) {
+  return attempt(async () => {
+    const address = email.trim().toLowerCase();
+    if (!EMAIL.test(address)) throw new UserFacingError("Enter their email address");
+    return serverBackend.inviteMember(accountId, address, role);
+  });
+}
+
+export async function revokeInvite(inviteId: string) {
+  return attempt(() => serverBackend.revokeInvite(inviteId));
+}
+
+export async function setMemberRole(accountId: string, profileId: string, role: AccountRole) {
+  return attempt(() => serverBackend.setMemberRole(accountId, profileId, role));
+}
+
+export async function removeMember(accountId: string, profileId: string) {
+  return attempt(() => serverBackend.removeMember(accountId, profileId));
+}
+
+export async function acceptInvite(inviteId: string) {
+  return attempt(() => serverBackend.acceptInvite(inviteId));
 }

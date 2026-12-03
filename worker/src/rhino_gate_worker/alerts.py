@@ -246,7 +246,27 @@ def founder_decision(portal: str, pr: PullRef, *, decision: str, reviewer: str, 
     )
 
 
+def invite(portal: str, *, account: str, inviter: str, role: str, expires, link: str) -> Email:
+    heading = f"{inviter} invited you to {account} on Rhino Gate"
+    what = (
+        "As an owner you can connect GitHub, manage the team and see every review."
+        if role == "owner"
+        else "You'll see the account's businesses, their pull requests and the senior reviews, and can add context."
+    )
+    lines = [
+        "Rhino Gate is the senior human review of the account's AI-written code.",
+        what,
+        f"Sign in with this email address to join. The invite works until {when(expires)}.",
+    ]
+    return Email(
+        subject=f"{inviter} invited you to {account} on Rhino Gate",
+        html=_layout(portal, heading, [escape(x) for x in lines], ("Join the team", link)),
+        text=_text(heading, lines, link),
+    )
+
+
 __all__ = [
+    "invite",
     "Email",
     "FindingLine",
     "PullRef",

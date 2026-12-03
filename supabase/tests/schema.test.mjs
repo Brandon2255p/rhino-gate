@@ -214,5 +214,46 @@ check("customers can't dismiss findings", (await admin("select dismissed_at from
 await as("brandon", "update public.findings set dismissed_at = now() where id = $1", [findingId]);
 check("staff can", (await admin("select dismissed_at from public.findings where id = $1", [findingId])).rows[0].dismissed_at !== null);
 
+// teams: owners invite by email, only that address can accept, an account always keeps an owner
+const DAN = "00000000-0000-0000-0000-00000000000d";
+await db.query(`insert into auth.users (id, email, raw_user_meta_data) values ($1, 'Dan@Example.com', $2)`, [DAN, { full_name: "Dan" }]);
+U.dan = DAN;
+await fails("members can't invite", "eve", "select public.v1_invite_member($1, 'x@example.com')", [accC], /Only an owner/);
+await fails("a bad address is refused", "cara", "select public.v1_invite_member($1, 'not an email')", [accC], /email address/);
+await fails("someone already in the account can't be invited", "cara", "select public.v1_invite_member($1, 'cara@example.com')", [accC], /already in this account/);
+const inviteId = (await one("cara", "select public.v1_invite_member($1, ' DAN@example.com ', 'member') id", [accC])).id;
+await fails("no resending within 10 minutes", "cara", "select public.v1_invite_member($1, 'dan@example.com', 'owner')", [accC], /just invited/);
+await admin("update public.account_invites set created_at = now() - interval '11 minutes' where id = $1", [inviteId]);
+const again = (await one("cara", "select public.v1_invite_member($1, 'dan@example.com', 'owner') id", [accC])).id;
+check("re-inviting refreshes the same invite", again === inviteId);
+check("the invite is stored in lower case, with the new role", (await admin("select email, role from public.account_invites where id = $1", [inviteId])).rows[0].email === "dan@example.com");
+await as("cara", "select public.v1_set_member_role($1, $2, 'owner')", [accC, U.cara]); // no-op: Cara stays owner
+check("Eve can't see Cara's invites", (await rows("eve", "select 1 from public.account_invites")).length === 0);
+const dansInvites = (await one("dan", "select public.v1_my_invites() i")).i;
+check("Dan sees his invite, whatever the case of his address", dansInvites.length === 1 && dansInvites[0].account_name !== undefined && dansInvites[0].role === "owner");
+await fails("Eve can't accept Dan's invite", "eve", "select public.v1_accept_invite($1)", [inviteId], /different email address/);
+check("Dan joins", (await one("dan", "select public.v1_accept_invite($1) a", [inviteId])).a === accC);
+check("accepting twice is harmless", (await one("dan", "select public.v1_accept_invite($1) a", [inviteId])).a === accC);
+check("Dan sees the account's businesses now", (await rows("dan", "select 1 from public.businesses where account_id = $1", [accC])).length >= 2);
+check("and his invite list is empty", (await one("dan", "select public.v1_my_invites() i")).i.length === 0);
+check("the join is in the audit log", (await rows("cara", "select 1 from public.audit_log where action = 'member.joined'")).length === 1);
+await as("cara", "select public.v1_set_member_role($1, $2, 'member')", [accC, DAN]);
+await fails("a member can't change roles", "dan", "select public.v1_set_member_role($1, $2, 'owner')", [accC, DAN], /Only an owner/);
+await fails("a member can't remove others", "dan", "select public.v1_remove_member($1, $2)", [accC, U.cara], /Only an owner/);
+await fails("the last owner can't be demoted", "cara", "select public.v1_set_member_role($1, $2, 'member')", [accC, U.cara], /at least one owner/);
+await fails("the last owner can't leave", "cara", "select public.v1_remove_member($1, $2)", [accC, U.cara], /at least one owner/);
+await as("dan", "select public.v1_remove_member($1, $2)", [accC, DAN]);
+check("anyone can leave", (await rows("dan", "select 1 from public.businesses where account_id = $1", [accC])).length === 0);
+const expired = (await one("cara", "select public.v1_invite_member($1, 'dan@example.com') id", [accC])).id;
+await admin(
+  "insert into public.audit_log (account_id, actor_id, action) select $1, $2, 'member.invited' from generate_series(1, 30)",
+  [accC, U.cara],
+);
+await fails("at most 30 invites a day", "cara", "select public.v1_invite_member($1, 'spam@example.com')", [accC], /a lot of invites/);
+await admin("update public.account_invites set expires_at = now() - interval '1 minute' where id = $1", [expired]);
+await fails("an expired invite can't be used", "dan", "select public.v1_accept_invite($1)", [expired], /expired/);
+await as("cara", "select public.v1_revoke_invite($1)", [expired]);
+await fails("nor a withdrawn one", "dan", "select public.v1_accept_invite($1)", [expired], /withdrawn/);
+
 console.log(failures ? `\n✗ ${failures} failed` : "\n✓ all database checks passed");
 process.exit(failures ? 1 : 0);
