@@ -85,7 +85,7 @@ await as("cara", "update public.businesses set intent = 'Inbox triage', sla_fall
 check("customers edit intent and SLA fallback", (await admin("select intent, sla_fallback from public.businesses where id = $1", [bizC])).rows[0].sla_fallback === "keep_holding");
 await as("eve", "update public.businesses set name = 'hacked' where id = $1", [bizC]);
 check("Eve can't rename Cara's business", (await admin("select name from public.businesses where id = $1", [bizC])).rows[0].name === "InboxForge");
-await fails("customers can't call admin functions", "cara", "select public.v1_admin_set_plan($1, 'partner')", [bizC], /staff/);
+await fails("customers can't set plans", "cara", "select public.v1_admin_set_plan($1, 'partner')", [bizC], /lead/);
 await as("brandon", "select public.v1_admin_set_plan($1, 'guard')", [bizC]);
 check("staff set the plan", (await admin("select plan from public.businesses where id = $1", [bizC])).rows[0].plan === "guard");
 
@@ -254,6 +254,81 @@ await admin("update public.account_invites set expires_at = now() - interval '1 
 await fails("an expired invite can't be used", "dan", "select public.v1_accept_invite($1)", [expired], /expired/);
 await as("cara", "select public.v1_revoke_invite($1)", [expired]);
 await fails("nor a withdrawn one", "dan", "select public.v1_accept_invite($1)", [expired], /withdrawn/);
+
+// staff: leads add reviewers and assign them customers; reviewers see only their customers
+const RITA = "00000000-0000-0000-0000-0000000000a1";
+const SAM = "00000000-0000-0000-0000-0000000000a2";
+await db.query(`insert into auth.users (id, email, raw_user_meta_data) values ($1, 'rita@example.com', '{}')`, [RITA]);
+U.rita = RITA;
+U.sam = SAM;
+check("Brandon, added before roles, is a lead", (await one("brandon", "select public.my_staff_role() r")).r === "lead");
+await fails("customers can't add staff", "cara", "select public.v1_lead_add_staff('cara@example.com')", [], /lead/);
+check("an existing sign-in becomes staff at once", (await one("brandon", "select public.v1_lead_add_staff(' Rita@Example.com ', 'reviewer') r")).r === "added");
+check("Rita is a reviewer", (await one("rita", "select public.my_staff_role() r")).r === "reviewer");
+await fails("nobody is added twice", "brandon", "select public.v1_lead_add_staff('rita@example.com')", [], /already on the staff/);
+await fails("reviewers can't add staff", "rita", "select public.v1_lead_add_staff('x@example.com')", [], /lead/);
+check("someone new is invited", (await one("brandon", "select public.v1_lead_add_staff('sam@example.com') r")).r === "invited");
+check("the lead sees the open invite", (await one("brandon", "select public.v1_lead_staff() s")).s.invites.length === 1);
+await db.query(`insert into auth.users (id, email, raw_user_meta_data) values ($1, 'SAM@example.com', '{}')`, [SAM]);
+check("Sam is staff from his first sign-in", (await one("sam", "select public.my_staff_role() r")).r === "reviewer");
+check("and the invite is used", (await one("brandon", "select public.v1_lead_staff() s")).s.invites.length === 0);
+await admin("insert into public.staff_invites (email, expires_at) values ('late@example.com', now() - interval '1 day')");
+await db.query(`insert into auth.users (id, email) values (gen_random_uuid(), 'late@example.com')`);
+check("an expired staff invite does nothing", (await admin("select count(*)::int n from public.admins")).rows[0].n === 3);
+
+check("an unassigned reviewer sees no customers", (await rows("rita", "select * from public.accounts")).length === 0);
+check("nor their pull requests", (await rows("rita", "select * from public.pull_requests")).length === 0);
+await fails("nor their code", "rita", "select public.v1_admin_review_snapshot($1)", [prId], /isn't assigned to you/);
+await fails("nor can decide on them", "rita", "select public.v1_admin_decide($1, 'approve_with_notes', 'x')", [prId], /isn't assigned to you/);
+await fails("reviewers can't assign themselves", "rita", "select public.v1_lead_assign_customer($1, $2)", [RITA, accC], /lead/);
+
+const openTask = (await admin(`insert into public.tasks (kind, priority, title, account_id, business_id) values ('follow_up', 3, 'Follow up with Cara', $1, $2) returning id, assignee_id`, [accC, bizC])).rows[0];
+check("a task for a customer without reviewers stays unassigned", openTask.assignee_id === null);
+await as("brandon", "select public.v1_lead_assign_customer($1, $2)", [RITA, accC]);
+check("assigning a reviewer hands them the unassigned tasks", (await admin("select assignee_id from public.tasks where id = $1", [openTask.id])).rows[0].assignee_id === RITA);
+check("the reviewer now sees that customer", (await rows("rita", "select * from public.accounts")).length === 1);
+check("its pull requests and businesses", (await rows("rita", "select * from public.pull_requests")).length === 1 && (await rows("rita", "select * from public.businesses")).length === 2);
+check("but not Eve's", (await rows("rita", "select * from public.businesses where account_id = $1", [accE])).length === 0);
+check("and its people", (await rows("rita", "select * from public.profiles where id = $1", [U.cara])).length === 1);
+check("not other customers' people", (await rows("rita", "select * from public.profiles where id = $1", [U.eve])).length === 0);
+check("Cara sees who reviews her code", (await rows("cara", "select 1 from public.audit_log where action = 'reviewer.assigned'")).length === 1);
+check("the reviewer reads the code", (await one("rita", "select public.v1_admin_review_snapshot($1) s", [prId])).s.head_sha === "abc123");
+await fails("reviewers can't set plans", "rita", "select public.v1_admin_set_plan($1, 'partner')", [bizC], /lead/);
+
+const prE = (await admin(`insert into public.pull_requests (repository_id, account_id, number, title, head_sha, status) values ($1, $2, 9, 'Eve PR', 'e1', 'held') returning id`, [repoId, accE])).rows[0].id;
+const taskE = (await admin(`insert into public.tasks (kind, priority, title, account_id, pull_request_id) values ('review', 1, 'Review Eve', $1, $2) returning id`, [accE, prE])).rows[0].id;
+check("the reviewer's board has only their customers' tasks", (await rows("rita", "select account_id from public.tasks where status <> 'done'")).every((t) => t.account_id === accC));
+check("the lead's board has everything", (await rows("brandon", "select 1 from public.tasks where id = $1", [taskE])).length === 1);
+await fails("reviewers can't move other customers' tasks", "rita", "select public.v1_admin_set_task_status($1, 'done')", [taskE], /No such task/);
+await fails("reviewers can't hand tasks to others", "rita", "select public.v1_admin_assign_task($1, $2)", [openTask.id, SAM], /Only a lead/);
+await fails("a task only goes to someone on that customer", "brandon", "select public.v1_admin_assign_task($1, $2)", [openTask.id, SAM], /Assign them to this customer/);
+await as("brandon", "select public.v1_lead_assign_customer($1, $2)", [SAM, accC]);
+await as("brandon", "select public.v1_admin_assign_task($1, $2)", [openTask.id, SAM]);
+check("the lead hands a task to Sam", (await admin("select assignee_id from public.tasks where id = $1", [openTask.id])).rows[0].assignee_id === SAM);
+const pick = (await admin(`insert into public.tasks (kind, priority, title, account_id) values ('follow_up', 3, 'next', $1) returning assignee_id`, [accC])).rows[0].assignee_id;
+check("new tasks go to the reviewer with fewer open tasks", pick === RITA, pick);
+
+const own = (await one("rita", "select public.v2_admin_add_task('Read the auth code', 'follow_up', $1) id", [bizC])).id;
+check("a reviewer's own task is theirs", (await admin("select assignee_id from public.tasks where id = $1", [own])).rows[0].assignee_id === RITA);
+await fails("not for other customers' businesses", "rita", "select public.v2_admin_add_task('x', 'follow_up', $1)", [bizE], /isn't assigned to you/);
+const leads = (await one("brandon", "select public.v2_admin_add_task('Plan the week') id")).id;
+check("a lead's task without a customer is theirs", (await admin("select assignee_id from public.tasks where id = $1", [leads])).rows[0].assignee_id === U.brandon);
+
+const overview = (await one("brandon", "select public.v1_lead_staff() s")).s;
+const ritaRow = overview.staff.find((x) => x.profile_id === RITA);
+check("the overview lists staff, customers and workload", overview.staff.length === 3 && ritaRow.customers.length === 1 && ritaRow.todo >= 2, JSON.stringify(ritaRow));
+await fails("reviewers don't get the overview", "rita", "select public.v1_lead_staff()", [], /lead/);
+check("reviewers see only themselves in the staff list", (await one("rita", "select public.v1_admin_staff() s")).s.length === 1);
+
+await as("brandon", "select public.v1_lead_unassign_customer($1, $2)", [SAM, accC]);
+check("taking Sam off Cara hands his tasks on", (await admin("select assignee_id from public.tasks where id = $1", [openTask.id])).rows[0].assignee_id === RITA);
+await fails("the last lead can't step down", "brandon", "select public.v1_lead_set_staff_role($1, 'reviewer')", [U.brandon], /at least one lead/);
+await fails("nor be removed", "brandon", "select public.v1_lead_remove_staff($1)", [U.brandon], /at least one lead/);
+await as("brandon", "select public.v1_lead_set_staff_role($1, 'lead')", [SAM]);
+check("a reviewer can be made a lead", (await rows("sam", "select 1 from public.accounts")).length === 2);
+await as("brandon", "select public.v1_lead_remove_staff($1)", [RITA]);
+check("a removed reviewer loses access", (await one("rita", "select public.is_admin() a")).a === false && (await rows("rita", "select * from public.pull_requests")).length === 0);
+check("and their open tasks are unassigned", (await admin("select count(*)::int n from public.tasks where assignee_id = $1 and status <> 'done'", [RITA])).rows[0].n === 0);
 
 console.log(failures ? `\n✗ ${failures} failed` : "\n✓ all database checks passed");
 process.exit(failures ? 1 : 0);

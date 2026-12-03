@@ -28,4 +28,4 @@ alter table public.account_invites enable row level security;
 -- members see their account's invites; staff see all. Invitees read theirs through v1_my_invites.
 create policy account_invites_select on public.account_invites
   for select to authenticated
-  using (account_id in (select public.my_account_ids()) or (select public.is_admin()));
+  using (account_id in (select public.my_account_ids()) or account_id in (select public.staff_account_ids()));

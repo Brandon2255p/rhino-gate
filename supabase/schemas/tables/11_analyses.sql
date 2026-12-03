@@ -27,4 +27,4 @@ alter table public.analyses enable row level security;
 
 create policy analyses_select on public.analyses
   for select to authenticated
-  using (account_id in (select public.my_account_ids()) or (select public.is_admin()));
+  using (account_id in (select public.my_account_ids()) or account_id in (select public.staff_account_ids()));

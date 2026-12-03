@@ -83,3 +83,14 @@ def test_invite_explains_the_role_and_escapes_names():
     assert email.subject == "Cara <c> invited you to Shop & Co on Rhino Gate"
     assert "Cara &lt;c&gt;" in email.html and "Shop &amp; Co" in email.html
     assert "can add context" in email.text and "Thu 10 Dec, 10:00 SAST" in email.text
+
+
+def test_staff_invite_says_what_the_role_sees():
+    new = alerts.staff_invite(
+        PORTAL, inviter="Brandon <b>", role="reviewer", expires=datetime(2026, 12, 18, 8, tzinfo=UTC), link="l"
+    )
+    assert new.subject == "Brandon <b> added you to the Rhino Gate staff"
+    assert "Brandon &lt;b&gt;" in new.html
+    assert "customers assigned to you" in new.text and "before Fri 18 Dec, 10:00 SAST" in new.text
+    existing = alerts.staff_invite(PORTAL, inviter="Brandon", role="lead", expires=None, link="l")
+    assert "as a lead" in existing.text and "find the task board" in existing.text

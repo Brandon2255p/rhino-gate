@@ -221,7 +221,7 @@ class Database:
 
     # tasks and audit
     def upsert_task(self, spec: TaskSpec, pr: Row, effort_minutes: int | None = None, notes: str = "") -> Row:
-        """The open task of this kind for the pull request, created or updated: {id, created}."""
+        """The open task of this kind for the pull request, created or updated: {id, assignee_id, created}."""
         return self.one(
             """insert into public.tasks (kind, priority, title, notes, account_id, business_id, pull_request_id,
                                          due_at, effort_minutes)
@@ -230,7 +230,7 @@ class Database:
                set priority = least(public.tasks.priority, excluded.priority), title = excluded.title,
                    due_at = excluded.due_at, effort_minutes = excluded.effort_minutes,
                    notes = case when excluded.notes = '' then public.tasks.notes else excluded.notes end
-               returning id, (xmax = 0) as created""",
+               returning id, assignee_id, (xmax = 0) as created""",
             (
                 spec.kind,
                 spec.priority,
@@ -341,6 +341,42 @@ class Database:
         )
 
     # team invites (public.account_invites)
+    def staff_emails(self, account_id: str | None, *, assignee_id: str | None = None, leads: bool = False) -> list[str]:
+        """Staff who hear about a customer's pull request: the task's assignee and the customer's reviewers. Leads too
+        when `leads` (critical findings), or when nobody is assigned to the customer."""
+        rows = self.all(
+            """select distinct u.email
+               from public.admins a join auth.users u on u.id = a.profile_id
+               where u.email is not null and (
+                 a.profile_id = %(assignee)s
+                 or exists (select 1 from public.staff_assignments s
+                            where s.profile_id = a.profile_id and s.account_id = %(account)s)
+                 or (a.role = 'lead' and (%(leads)s or not exists (
+                       select 1 from public.staff_assignments s where s.account_id = %(account)s)))
+               )
+               order by u.email""",
+            {"assignee": assignee_id, "account": account_id, "leads": leads},
+        )
+        return [r["email"] for r in rows]
+
+    def unsent_staff_invites(self, limit: int) -> list[Row]:
+        """Leads' staff invitations not emailed yet: new people (pending) and existing sign-ins (already accepted)."""
+        return self.all(
+            """select i.id, i.email, i.role, i.created_at, i.expires_at, i.accepted_at,
+                      coalesce(nullif(p.full_name, ''), p.email, 'Rhino Gate') as inviter
+               from public.staff_invites i
+               left join public.profiles p on p.id = i.invited_by
+               where i.email_sent_at is null and i.revoked_at is null
+                 and (i.accepted_at is not null or i.expires_at > now())
+                 and i.created_at > now() - interval '14 days'
+               order by i.created_at limit %s
+               for update of i skip locked""",
+            (limit,),
+        )
+
+    def staff_invite_emailed(self, invite_id: str) -> None:
+        self.conn.execute("update public.staff_invites set email_sent_at = now() where id = %s", (invite_id,))
+
     def unsent_invites(self, limit: int) -> list[Row]:
         return self.all(
             """select i.id, i.email, i.role, i.created_at, i.expires_at, a.name as account_name,

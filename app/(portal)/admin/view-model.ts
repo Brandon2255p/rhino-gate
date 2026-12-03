@@ -3,8 +3,8 @@
 import { useRouter } from "next/navigation";
 import { useEffect, useState, useTransition } from "react";
 import type { NewTask } from "@/components/admin/board-screen";
-import { addTask, setTaskStatus } from "@/lib/actions/admin";
-import type { TaskStatus } from "@/lib/models";
+import { addTask, assignTask, setTaskStatus } from "@/lib/actions/admin";
+import type { BoardFilter, TaskStatus } from "@/lib/models";
 
 export function useBoardViewModel() {
   const router = useRouter();
@@ -22,13 +22,14 @@ export function useBoardViewModel() {
     newTask,
     error,
     pending,
+    onWho: (who: BoardFilter) => router.replace(`/admin?who=${encodeURIComponent(who)}`, { scroll: false }),
     onNewTask: setNewTask,
     onAddTask: () =>
       newTask &&
       start(async () => {
         setError(null);
         const due = newTask.dueAt ? new Date(newTask.dueAt).toISOString() : null;
-        const res = await addTask(newTask.title, newTask.kind, null, due, newTask.notes);
+        const res = await addTask(newTask.title, newTask.kind, null, due, newTask.notes, newTask.assigneeId || null);
         if (!res.ok) return setError(res.error);
         setNewTask(null);
         router.refresh();
@@ -37,6 +38,13 @@ export function useBoardViewModel() {
       start(async () => {
         setError(null);
         const res = await setTaskStatus(taskId, status);
+        if (!res.ok) return setError(res.error);
+        router.refresh();
+      }),
+    onAssign: (taskId: string, profileId: string | null) =>
+      start(async () => {
+        setError(null);
+        const res = await assignTask(taskId, profileId);
         if (!res.ok) return setError(res.error);
         router.refresh();
       }),

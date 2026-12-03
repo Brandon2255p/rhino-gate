@@ -8,7 +8,7 @@ export default async function PortalLayout({ children }: { children: React.React
   const me = await serverBackend.me();
   if (!me) redirect("/sign-in");
   return (
-    <ShellView name={me.name || me.email} isAdmin={me.isAdmin}>
+    <ShellView name={me.name || me.email} staffRole={me.staffRole}>
       {children}
     </ShellView>
   );

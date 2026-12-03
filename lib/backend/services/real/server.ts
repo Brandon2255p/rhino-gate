@@ -31,6 +31,9 @@ import type {
   ReviewScreen,
   Task,
   TeamScreen,
+  StaffMember,
+  StaffRole,
+  StaffScreen,
 } from "@/lib/models";
 
 // Row shapes as PostgREST returns them. Hand-written until `just gen-types` generates lib/supabase/database.types.ts
@@ -140,10 +143,37 @@ interface TaskRow {
   effort_minutes: number | null;
   pull_request_id: string | null;
   business_id: string | null;
+  account_id: string | null;
+  assignee_id: string | null;
   created_at: string;
   businesses: { name: string } | null;
   accounts: { name: string } | null;
   pull_requests: { risk_tier: Task["riskTier"] } | null;
+  assignee: { full_name: string; email: string | null } | null;
+}
+interface StaffJson {
+  profile_id: string;
+  name: string;
+  email: string | null;
+  role: StaffRole;
+  account_ids: string[];
+}
+interface StaffOverviewJson {
+  staff: {
+    profile_id: string;
+    name: string;
+    email: string | null;
+    role: StaffRole;
+    added_at: string;
+    customers: { id: string; name: string }[];
+    todo: number;
+    in_progress: number;
+    overdue: number;
+    done_week: number;
+  }[];
+  invites: { id: string; email: string; role: StaffRole; created_at: string; expires_at: string; email_sent: boolean }[];
+  unassigned_tasks: number;
+  customers: { id: string; name: string }[];
 }
 interface MemberRow {
   role: AccountSummary["role"];
@@ -218,9 +248,10 @@ interface SnapshotRow {
 
 function check<T>(res: { data: unknown; error: DbError | null }): T {
   if (res.error) {
-    if (res.error.code === "42501" || res.error.code === "22023" || res.error.code === "P0002") {
-      throw new UserFacingError(res.error.message);
-    }
+    const { code, message } = res.error;
+    // the codes our functions raise on purpose; 23505 only for our own messages, not Postgres' "duplicate key ..."
+    const ours = ["42501", "22023", "P0002", "54000"].includes(code ?? "") || (code === "23505" && !message.startsWith("duplicate key"));
+    if (ours) throw new UserFacingError(message);
     throw new Error(res.error.message);
   }
   return res.data as T;
@@ -281,7 +312,7 @@ const toRepo = (r: RepoRow): Repository => ({
   active: r.active,
 });
 
-const TASK_SELECT = "*, businesses(name), accounts(name), pull_requests(risk_tier)";
+const TASK_SELECT = "*, businesses(name), accounts(name), pull_requests(risk_tier), assignee:profiles!tasks_assignee_id_fkey(full_name, email)";
 
 const PULL_SELECT =
   "id, number, title, html_url, status, risk_tier, sla_due_at, updated_at, business_id, author_login, head_sha, is_draft, state, repositories(full_name), businesses(name)";
@@ -358,9 +389,20 @@ const toTask = (r: TaskRow): Task => ({
   pullRequestId: r.pull_request_id,
   businessId: r.business_id,
   businessName: r.businesses?.name ?? null,
+  accountId: r.account_id,
   accountName: r.accounts?.name ?? null,
   riskTier: r.pull_requests?.risk_tier ?? null,
+  assigneeId: r.assignee_id,
+  assigneeName: r.assignee ? r.assignee.full_name || r.assignee.email || "Staff" : null,
   createdAt: r.created_at,
+});
+
+const toStaffMember = (r: StaffJson): StaffMember => ({
+  profileId: r.profile_id,
+  name: r.name || r.email || "Staff",
+  email: r.email ?? "",
+  role: r.role,
+  accountIds: r.account_ids ?? [],
 });
 
 export class SupabaseServerBackend implements ServerBackendService {
@@ -385,8 +427,8 @@ export class SupabaseServerBackend implements ServerBackendService {
     const profile = check<{ email: string | null; full_name: string } | null>(
       await db.from("profiles").select("email, full_name").eq("id", id).maybeSingle(),
     );
-    const isAdmin = check<boolean>(await db.rpc("is_admin")) === true;
-    return { id, email: profile?.email ?? "", name: profile?.full_name ?? "", isAdmin };
+    const staffRole = check<StaffRole | null>(await db.rpc("my_staff_role")) ?? null;
+    return { id, email: profile?.email ?? "", name: profile?.full_name ?? "", isAdmin: staffRole !== null, staffRole };
   }
 
   async sendCode(email: string) {
@@ -693,6 +735,7 @@ export class SupabaseServerBackend implements ServerBackendService {
   async board(): Promise<BoardScreen> {
     const db = await this.db();
     const weekAgo = new Date(Date.now() - 7 * 864e5).toISOString();
+    const [me, staff] = await Promise.all([this.me(), db.rpc("v1_admin_staff")]);
     const [tasks, held, accounts, businesses] = await Promise.all([
       db
         .from("tasks")
@@ -718,6 +761,9 @@ export class SupabaseServerBackend implements ServerBackendService {
         customers: accounts.count ?? 0,
         businesses: businesses.count ?? 0,
       },
+      meId: me?.id ?? "",
+      isLead: me?.staffRole === "lead",
+      staff: check<StaffJson[]>(staff).map(toStaffMember),
     };
   }
 
@@ -787,19 +833,42 @@ export class SupabaseServerBackend implements ServerBackendService {
     check<unknown>(await db.rpc("v1_admin_set_task_status", { p_task_id: taskId, p_status: status }));
   }
 
-  async addTask(title: string, kind: Task["kind"], businessId: string | null, dueAt: string | null, notes: string) {
+  async addTask(title: string, kind: Task["kind"], businessId: string | null, dueAt: string | null, notes: string, assigneeId: string | null) {
     const db = await this.db();
-    check<unknown>(await db.rpc("v1_admin_add_task", { p_title: title, p_kind: kind, p_business_id: businessId, p_due_at: dueAt, p_notes: notes }));
+    check<unknown>(
+      await db.rpc("v2_admin_add_task", {
+        p_title: title,
+        p_kind: kind,
+        p_business_id: businessId,
+        p_due_at: dueAt,
+        p_notes: notes,
+        p_assignee_id: assigneeId,
+      }),
+    );
+  }
+
+  async assignTask(taskId: string, profileId: string | null) {
+    const db = await this.db();
+    check<unknown>(await db.rpc("v1_admin_assign_task", { p_task_id: taskId, p_profile_id: profileId }));
   }
 
   async customers(): Promise<CustomerRow[]> {
     const db = await this.db();
-    const accounts = check<CustomerAccountRow[]>(
-      await db.from("accounts").select("id, name, nda_acceptances(nda_version), businesses(id, name, plan, intent, repositories(count))").order("name"),
-    );
+    const [rows, assigned] = await Promise.all([
+      db.from("accounts").select("id, name, nda_acceptances(nda_version), businesses(id, name, plan, intent, repositories(count))").order("name"),
+      db.from("staff_assignments").select("profile_id, account_id"),
+    ]);
+    const accounts = check<CustomerAccountRow[]>(rows);
+    const assignments = check<{ profile_id: string; account_id: string }[]>(assigned);
+    const ids = [...new Set(assignments.map((x) => x.profile_id))];
+    const people = ids.length
+      ? check<{ id: string; full_name: string; email: string | null }[]>(await db.from("profiles").select("id, full_name, email").in("id", ids))
+      : [];
+    const nameOf = new Map(people.map((p) => [p.id, p.full_name || p.email || "Staff"]));
     return accounts.map((a) => ({
       accountId: a.id,
       accountName: a.name,
+      reviewers: assignments.filter((x) => x.account_id === a.id).map((x) => nameOf.get(x.profile_id) ?? "Staff").sort(),
       ndaAccepted: (a.nda_acceptances ?? []).some((n) => n.nda_version === NDA_VERSION),
       businesses: (a.businesses ?? []).map((b) => ({
         id: b.id,
@@ -819,5 +888,67 @@ export class SupabaseServerBackend implements ServerBackendService {
   async dismissFinding(findingId: string) {
     const db = await this.db();
     check<unknown>(await db.from("findings").update({ dismissed_at: new Date().toISOString() }).eq("id", findingId));
+  }
+
+  // leads: managing staff
+  async staffScreen(): Promise<StaffScreen> {
+    const db = await this.db();
+    const [me, overview] = await Promise.all([this.me(), db.rpc("v1_lead_staff")]);
+    const o = check<StaffOverviewJson>(overview);
+    return {
+      staff: o.staff.map((x) => ({
+        profileId: x.profile_id,
+        name: x.name || x.email || "Staff",
+        email: x.email ?? "",
+        role: x.role,
+        addedAt: x.added_at,
+        customers: x.customers,
+        todo: x.todo,
+        inProgress: x.in_progress,
+        overdue: x.overdue,
+        doneWeek: x.done_week,
+        isMe: x.profile_id === me?.id,
+      })),
+      invites: o.invites.map((i) => ({
+        id: i.id,
+        email: i.email,
+        role: i.role,
+        createdAt: i.created_at,
+        expiresAt: i.expires_at,
+        emailSent: i.email_sent,
+      })),
+      unassignedTasks: o.unassigned_tasks,
+      customers: o.customers,
+    };
+  }
+
+  async addStaff(email: string, role: StaffRole) {
+    const db = await this.db();
+    return check<"added" | "invited">(await db.rpc("v1_lead_add_staff", { p_email: email, p_role: role }));
+  }
+
+  async revokeStaffInvite(inviteId: string) {
+    const db = await this.db();
+    check<unknown>(await db.rpc("v1_lead_revoke_staff_invite", { p_invite_id: inviteId }));
+  }
+
+  async setStaffRole(profileId: string, role: StaffRole) {
+    const db = await this.db();
+    check<unknown>(await db.rpc("v1_lead_set_staff_role", { p_profile_id: profileId, p_role: role }));
+  }
+
+  async removeStaff(profileId: string) {
+    const db = await this.db();
+    check<unknown>(await db.rpc("v1_lead_remove_staff", { p_profile_id: profileId }));
+  }
+
+  async assignCustomer(profileId: string, accountId: string) {
+    const db = await this.db();
+    check<unknown>(await db.rpc("v1_lead_assign_customer", { p_profile_id: profileId, p_account_id: accountId }));
+  }
+
+  async unassignCustomer(profileId: string, accountId: string) {
+    const db = await this.db();
+    check<unknown>(await db.rpc("v1_lead_unassign_customer", { p_profile_id: profileId, p_account_id: accountId }));
   }
 }

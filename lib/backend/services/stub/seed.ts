@@ -10,13 +10,20 @@ import type {
   Repository,
   Review,
   RiskTier,
+  StaffRole,
   Task,
 } from "@/lib/models";
 
 // Seed data for the stub backend: Brandon's own businesses (InboxForge with two repos, Together with one) and a
 // sample customer with a held pull request, so every screen has something real-looking to show.
 
-export const STUB_USER = { id: "u-brandon", email: "brandon@rhino-gate.com", name: "Brandon Piner", isAdmin: true };
+export const STUB_USER = {
+  id: "u-brandon",
+  email: "brandon@rhino-gate.com",
+  name: "Brandon Piner",
+  isAdmin: true,
+  staffRole: "lead" as StaffRole | null,
+};
 
 const hoursFromNow = (h: number) => new Date(Date.now() + h * 3600_000).toISOString();
 const daysAgo = (d: number) => new Date(Date.now() - d * 864e5).toISOString();
@@ -49,7 +56,24 @@ export const STUB_PEOPLE: Record<string, { name: string; email: string; joinedAt
   "u-thandi": { name: "Thandi Mokoena", email: "thandi@inboxforge.co.za", joinedAt: "2026-11-28T09:00:00.000Z" },
   "u-lerato": { name: "Lerato Dlamini", email: "lerato@emberandwick.co.za", joinedAt: "2026-11-25T09:00:00.000Z" },
   "u-zanele": { name: "Zanele Khumalo", email: "zanele@kasicuts.co.za", joinedAt: "2026-11-30T09:00:00.000Z" },
+  "u-nomsa": { name: "Nomsa Ndlovu", email: "nomsa@rhino-gate.com", joinedAt: "2026-12-01T09:00:00.000Z" },
 };
+
+export interface StubStaff {
+  profileId: string;
+  role: StaffRole;
+  addedAt: string;
+  accountIds: string[];
+}
+
+export interface StubStaffInvite {
+  id: string;
+  email: string;
+  role: StaffRole;
+  createdAt: string;
+  expiresAt: string;
+  emailSent: boolean;
+}
 
 export interface StubPull {
   id: string;
@@ -82,6 +106,8 @@ export interface StubState {
   tasks: Task[];
   audit: (AuditEntry & { accountId: string })[];
   invites: StubInvite[];
+  staff: StubStaff[];
+  staffInvites: StubStaffInvite[];
 }
 
 const profile = {
@@ -358,8 +384,11 @@ export function seed(ndaVersion: string): StubState {
         pullRequestId: "pr-1",
         businessId: "biz-candles",
         businessName: "Ember & Wick",
+        accountId: "acc-lerato",
         accountName: "Lerato Ventures",
         riskTier: "t3",
+        assigneeId: "u-nomsa",
+        assigneeName: "Nomsa Ndlovu",
         createdAt: daysAgo(0.1),
       },
       {
@@ -374,8 +403,11 @@ export function seed(ndaVersion: string): StubState {
         pullRequestId: "pr-2",
         businessId: "biz-inboxforge",
         businessName: "InboxForge",
+        accountId: "acc-brandon",
         accountName: "Brandon's businesses",
         riskTier: "t4",
+        assigneeId: "u-brandon",
+        assigneeName: "Brandon Piner",
         createdAt: daysAgo(0.3),
       },
       {
@@ -390,8 +422,11 @@ export function seed(ndaVersion: string): StubState {
         pullRequestId: null,
         businessId: "biz-candles",
         businessName: "Ember & Wick",
+        accountId: "acc-lerato",
         accountName: "Lerato Ventures",
         riskTier: null,
+        assigneeId: null,
+        assigneeName: null,
         createdAt: daysAgo(1),
       },
       {
@@ -406,8 +441,11 @@ export function seed(ndaVersion: string): StubState {
         pullRequestId: "pr-3",
         businessId: "biz-together",
         businessName: "Together",
+        accountId: "acc-brandon",
         accountName: "Brandon's businesses",
         riskTier: "t2",
+        assigneeId: "u-brandon",
+        assigneeName: "Brandon Piner",
         createdAt: daysAgo(1),
       },
     ],
@@ -434,6 +472,20 @@ export function seed(ndaVersion: string): StubState {
         invitedBy: "u-zanele",
         createdAt: daysAgo(0.2),
         expiresAt: hoursFromNow(7 * 24 - 5),
+        emailSent: true,
+      },
+    ],
+    staff: [
+      { profileId: "u-brandon", role: "lead", addedAt: "2026-11-20T09:00:00.000Z", accountIds: ["acc-brandon"] },
+      { profileId: "u-nomsa", role: "reviewer", addedAt: "2026-12-01T09:00:00.000Z", accountIds: ["acc-lerato"] },
+    ],
+    staffInvites: [
+      {
+        id: "sinv-1",
+        email: "pieter@devreview.co.za",
+        role: "reviewer",
+        createdAt: daysAgo(0.5),
+        expiresAt: hoursFromNow(13 * 24),
         emailSent: true,
       },
     ],

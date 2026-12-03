@@ -28,7 +28,9 @@ class Settings(BaseSettings):
     # alert emails through Resend: optional, nothing is emailed without a key
     resend_api_key: str = ""
     email_from: str = "Rhino Gate <alerts@rhino-gate.com>"
-    staff_emails: str = ""  # comma-separated: who hears about holds, critical findings and deadlines
+    # comma-separated: staff alerts go to the customer's reviewers and leads (Staff page); these addresses only when
+    # nobody on the staff has an email address for it
+    staff_emails: str = ""
     due_soon_minutes: int = 60
 
     @property

@@ -77,8 +77,10 @@ Its load order is set by `schema_paths` in `supabase/config.toml`.
   workflow commits the generated migration on every branch push, or run `just create-migration <name>` locally.
 - **App-facing functions are versioned**: `functions_v1/v1_<name>.sql` defines `public.v1_<name>`. To change a
   signature or behaviour, add `functions_v2/v2_<name>.sql` and keep v1 until no client uses it.
-- **Staff functions** start with `perform public.assert_admin();`. Customer data is scoped by
-  `account_id in (select public.my_account_ids())`; staff see everything through `(select public.is_admin())`.
+- **Staff functions** start with `perform public.assert_admin();` (any staff), `assert_lead()` (leads), or
+  `assert_staff_for(account)` / `assert_staff_for_pr(pr)` (staff assigned to that customer; leads always). Customer
+  data is scoped by `account_id in (select public.my_account_ids())`; staff by
+  `account_id in (select public.staff_account_ids())` (leads: every account; reviewers: their assigned customers).
 - **The worker's queue** lives in the `private` schema, which the API doesn't expose.
 - After any schema change, run `pnpm test:db` and add checks to `supabase/tests/schema.test.mjs`; worker queries are
   covered by `worker/tests/test_worker_integration.py` on a real Postgres.

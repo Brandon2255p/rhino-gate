@@ -22,11 +22,16 @@ export type KnowledgeKind = "note" | "architecture" | "decision" | "link" | "con
 export type DataSensitivity = "none" | "personal" | "financial" | "health";
 export type Stage = "idea" | "building" | "live" | "scaling";
 
+/** Rhino Gate staff: a lead sees every customer and manages staff; a reviewer sees the customers assigned to them. */
+export type StaffRole = "lead" | "reviewer";
+
 export interface Me {
   id: string;
   email: string;
   name: string;
+  /** staff (lead or reviewer) */
   isAdmin: boolean;
+  staffRole: StaffRole | null;
 }
 
 export type AccountRole = "owner" | "member";
@@ -186,8 +191,12 @@ export interface Task {
   pullRequestId: string | null;
   businessId: string | null;
   businessName: string | null;
+  accountId: string | null;
   accountName: string | null;
   riskTier: RiskTier | null;
+  /** the staff member doing it; null: unassigned, for a lead to hand out */
+  assigneeId: string | null;
+  assigneeName: string | null;
   createdAt: string;
 }
 
@@ -263,9 +272,58 @@ export interface ConnectScreen {
   appInstallUrl: string | null;
 }
 
+/** Someone on Rhino Gate's staff, as the board's filter and hand-out menu need them. */
+export interface StaffMember {
+  profileId: string;
+  name: string;
+  email: string;
+  role: StaffRole;
+  /** the customers assigned to them (leads work on every customer anyway) */
+  accountIds: string[];
+}
+
 export interface BoardScreen {
   tasks: Task[];
   stats: { held: number; overdue: number; dueToday: number; customers: number; businesses: number };
+  meId: string;
+  isLead: boolean;
+  /** leads: all staff; reviewers: themselves */
+  staff: StaffMember[];
+}
+
+/** Whose tasks the board shows: "all", "mine", "unassigned", or one staff member's profile id. */
+export type BoardFilter = string;
+
+/** A staff member on the leads' Staff page, with their customers and workload. */
+export interface StaffRow {
+  profileId: string;
+  name: string;
+  email: string;
+  role: StaffRole;
+  addedAt: string;
+  customers: { id: string; name: string }[];
+  todo: number;
+  inProgress: number;
+  overdue: number;
+  doneWeek: number;
+  isMe: boolean;
+}
+
+/** A lead's invitation to join the staff, waiting for the person's first sign-in. */
+export interface StaffInvite {
+  id: string;
+  email: string;
+  role: StaffRole;
+  createdAt: string;
+  expiresAt: string;
+  emailSent: boolean;
+}
+
+export interface StaffScreen {
+  staff: StaffRow[];
+  invites: StaffInvite[];
+  unassignedTasks: number;
+  customers: { id: string; name: string }[];
 }
 
 export interface ReviewScreen extends PullDetail {
@@ -318,5 +376,7 @@ export interface CustomerRow {
   accountId: string;
   accountName: string;
   ndaAccepted: boolean;
+  /** names of the staff assigned to this customer */
+  reviewers: string[];
   businesses: { id: string; name: string; plan: Plan; repoCount: number; intent: string }[];
 }

@@ -41,7 +41,7 @@ alter table public.businesses enable row level security;
 
 create policy businesses_select on public.businesses
   for select to authenticated
-  using (account_id in (select public.my_account_ids()) or (select public.is_admin()));
+  using (account_id in (select public.my_account_ids()) or account_id in (select public.staff_account_ids()));
 
 create policy businesses_insert on public.businesses
   for insert to authenticated
